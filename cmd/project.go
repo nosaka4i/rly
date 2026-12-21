@@ -1,4 +1,4 @@
-package main
+package cmd
 
 import (
 	"errors"
@@ -19,7 +19,9 @@ const (
 	stagingName     = "staging"
 	// Size guard for one bundle's uncompressed data (~5MB gzipped at ~10:1).
 	defaultMaxBundleBytes = 50 << 20
-	// The remote inbox defaults to ~/.rly/inbox/<project dir name>.
+	// Pushes land in <remote root>/.rly/inbox; a project-less push --file,
+	// which has no root, lands in ~/.rly/inbox.
+	remoteInbox        = ".rly/inbox"
 	defaultRemoteBase  = "~/.rly/inbox"
 	defaultHTTPTimeout = 10 * time.Second
 	defaultSnapTimeout = 2 * time.Minute
@@ -36,16 +38,66 @@ type Config struct {
 	Logs           []LogSource      `toml:"logs"`
 	HTTP           []HTTPTarget     `toml:"http"`
 	Snapshots      []SnapshotConfig `toml:"snapshot"`
+	Pulls          []PullEntry      `toml:"pull"`
 }
 
 type RemoteConfig struct {
 	// Target is anything ssh accepts as a destination: an alias from
 	// ~/.ssh/config, host, or user@host.
 	Target string `toml:"target"`
-	// Path is the directory on the remote side; "~/" is expanded remotely.
+	// Root is the project's root on the remote. It defaults to the local
+	// project root's path relative to $HOME, which the remote resolves
+	// against its own home (both machines keep repos at the same place).
+	Root string `toml:"root"`
+	// Path is where pushes land on the remote side; "~/" is expanded
+	// remotely and a relative path is relative to the remote home.
+	// Defaults to <root>/.rly/inbox.
 	Path string `toml:"path"`
 	// SSH is the ssh command to use, e.g. "ssh -p 2222". Defaults to "ssh".
 	SSH string `toml:"ssh"`
+}
+
+// PullEntry is one [[pull]] entry: a folder on the remote whose files of
+// the listed types are copied (append-only) into a local folder.
+type PullEntry struct {
+	Name string `toml:"name"`
+	// Path is the remote folder, relative to [remote] root unless absolute.
+	Path string `toml:"path"`
+	// To is the local folder, relative to the project root.
+	To string `toml:"to"`
+	// Types is the required whitelist of file extensions, without dots.
+	Types []string `toml:"types"`
+	// Open opens the local folder after the pull (open / xdg-open).
+	Open bool `toml:"open,omitempty"`
+}
+
+// validatePulls checks [[pull]] entries and normalizes their types.
+func validatePulls(pulls []PullEntry, file string) error {
+	seen := map[string]bool{}
+	for i := range pulls {
+		e := &pulls[i]
+		switch {
+		case e.Name == "":
+			return fmt.Errorf("%s: [[pull]] entry %d has no name", file, i+1)
+		case seen[e.Name]:
+			return fmt.Errorf("%s: two [[pull]] entries are named %q", file, e.Name)
+		case e.Path == "":
+			return fmt.Errorf("%s: [[pull]] %q has no path (the remote folder)", file, e.Name)
+		case e.To == "":
+			return fmt.Errorf("%s: [[pull]] %q has no to (the local folder)", file, e.Name)
+		case len(e.Types) == 0:
+			return fmt.Errorf("%s: [[pull]] %q has no types; list the file extensions to pull, e.g. types = [\"html\", \"png\"]", file, e.Name)
+		}
+		seen[e.Name] = true
+		for j, t := range e.Types {
+			t = strings.TrimPrefix(strings.TrimSpace(t), ".")
+			if t == "" || strings.ContainsAny(t, `/\`) || hasGlobMeta(t) {
+				return fmt.Errorf("%s: [[pull]] %q: type %q must be a plain file extension like \"png\"", file, e.Name, e.Types[j])
+			}
+			e.Types[j] = t
+		}
+	}
+	return nil
 }
 
 // LogSource is one [[logs]] entry: a log file or a glob of them, wherever
@@ -211,6 +263,9 @@ func loadConfig(p *Project) (*Config, error) {
 	if err := validateLogs(cfg.Logs, p.ConfigFile); err != nil {
 		return nil, err
 	}
+	if err := validatePulls(cfg.Pulls, p.ConfigFile); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -292,17 +347,23 @@ func (c *Config) applyDefaults(p *Project) {
 	if c.MaxBundleBytes <= 0 {
 		c.MaxBundleBytes = defaultMaxBundleBytes
 	}
-	if c.Remote.Path == "" {
-		c.Remote.Path = defaultRemoteBase
-		if p != nil {
-			c.Remote.Path += "/" + filepath.Base(p.Root)
-		}
-	}
 	if c.Remote.SSH == "" {
 		c.Remote.SSH = "ssh"
 	}
 	if p == nil {
-		return // project-less single-file push: nothing below applies
+		// Project-less push --file: no root to mirror, nothing below applies.
+		if c.Remote.Path == "" {
+			c.Remote.Path = defaultRemoteBase
+		}
+		return
+	}
+	if c.Remote.Root == "" {
+		// Empty if the project is outside $HOME; push and pull then ask for
+		// [remote] root or path.
+		c.Remote.Root = homeRelative(p.Root)
+	}
+	if c.Remote.Path == "" && c.Remote.Root != "" {
+		c.Remote.Path = strings.TrimRight(c.Remote.Root, "/") + "/" + remoteInbox
 	}
 	if c.StagingDir == "" {
 		c.StagingDir = filepath.Join(p.RlyDir, stagingName)
@@ -317,6 +378,34 @@ func (c *Config) applyDefaults(p *Project) {
 		}
 		c.Snapshots[i].Dir = p.resolvePath(c.Snapshots[i].Dir)
 	}
+}
+
+// homeRelative returns dir relative to $HOME in slash form, or "" if dir is
+// not strictly inside it. Symlinks are resolved if the plain paths don't
+// match (e.g. /home vs /System/Volumes/Data/home).
+func homeRelative(dir string) string {
+	rel := func(home, d string) string {
+		r, err := filepath.Rel(home, d)
+		if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+			return ""
+		}
+		return filepath.ToSlash(r)
+	}
+	home := homeDir()
+	if r := rel(home, dir); r != "" {
+		return r
+	}
+	h, err1 := filepath.EvalSymlinks(home)
+	d, err2 := filepath.EvalSymlinks(dir)
+	if err1 != nil || err2 != nil {
+		return ""
+	}
+	return rel(h, d)
+}
+
+// errNoRemoteRoot explains why a remote root or path couldn't be derived.
+func errNoRemoteRoot(p *Project) error {
+	return fmt.Errorf("can't tell where %s lives on the remote: it isn't under $HOME\nset [remote] root (the project's path on the remote) in %s", p.Root, p.localConfigFile())
 }
 
 func parseTimeout(s string, def time.Duration) (time.Duration, error) {
@@ -357,8 +446,11 @@ const configTemplate = `# rly project configuration — check this file in.
 # ssh destination: an alias from ~/.ssh/config, host, or user@host.
 # Leave empty to only bundle locally.
 target = ""
-# Directory on the remote side ("~/" is expanded there).
-# Default: ~/.rly/inbox/<project dir name>
+# The project's root on the remote. Default: the same path relative to
+# $HOME as here (e.g. work/src/github.com/me/proj), which suits machines
+# that keep repos in the same place. Set it in config.local otherwise.
+# root = "work/src/github.com/me/proj"
+# Where pushes land ("~/" is expanded there). Default: <root>/.rly/inbox
 # path = "~/.rly/inbox/myproject"
 # ssh = "ssh -p 2222"
 
@@ -388,33 +480,86 @@ target = ""
 # command = "sqlite3 data/app.db \".backup {out}\""
 # output = "app.db"
 # timeout = "2m"
+
+# Pulls: folders on the remote copied here (rly pull). Only files with a
+# listed extension cross; types is required. Nothing is ever deleted here.
+# path is relative to [remote] root, to to the project root.
+# [[pull]]
+# name = "mockups"
+# path = ".mockups"
+# to = ".mockups"
+# types = ["html", "png", "jpg", "jpeg", "gif", "svg", "webp", "pdf", "css", "js"]
+# open = true                    # open the folder afterwards
 `
 
 const gitignoreTemplate = `# Managed by rly: bundles, sync state and personal overrides stay out of git.
 /staging/
+/inbox/
 /config.local
 /state.json
+/activity.log
 `
 
 // initProject creates root/.rly with a config template, a .gitignore and
-// the staging dir. It never overwrites an existing config.
-func initProject(root string) (*Project, error) {
-	p := &Project{Root: root, RlyDir: filepath.Join(root, rlyDirName)}
+// the staging dir. An existing config is never touched: then only lines
+// missing from .rly/.gitignore are appended (returned in added), and if
+// none are missing it is an error.
+func initProject(root string) (p *Project, added []string, err error) {
+	p = &Project{Root: root, RlyDir: filepath.Join(root, rlyDirName)}
 	p.ConfigFile = filepath.Join(p.RlyDir, configName)
+	gi := filepath.Join(p.RlyDir, ".gitignore")
 	if _, err := os.Stat(p.ConfigFile); err == nil {
-		return p, fmt.Errorf("%s already exists; edit it directly", p.ConfigFile)
+		added, err := updateGitignore(gi)
+		if err != nil {
+			return p, nil, err
+		}
+		if len(added) == 0 {
+			return p, nil, fmt.Errorf("%s already exists; edit it directly", p.ConfigFile)
+		}
+		return p, added, nil
 	}
 	if err := os.MkdirAll(filepath.Join(p.RlyDir, stagingName), 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.WriteFile(p.ConfigFile, []byte(configTemplate), 0o644); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	gi := filepath.Join(p.RlyDir, ".gitignore")
 	if _, err := os.Stat(gi); errors.Is(err, fs.ErrNotExist) {
 		if err := os.WriteFile(gi, []byte(gitignoreTemplate), 0o644); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+	} else if _, err := updateGitignore(gi); err != nil {
+		return nil, nil, err
+	}
+	return p, nil, nil
+}
+
+// updateGitignore appends the template's entries missing from path
+// (creating it if needed) and returns them.
+func updateGitignore(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	have := map[string]bool{}
+	for _, l := range strings.Split(string(data), "\n") {
+		have[strings.TrimSpace(l)] = true
+	}
+	var missing []string
+	for _, l := range strings.Split(gitignoreTemplate, "\n") {
+		if l != "" && !strings.HasPrefix(l, "#") && !have[l] {
+			missing = append(missing, l)
 		}
 	}
-	return p, nil
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	out := string(data)
+	if len(data) == 0 {
+		out = gitignoreTemplate[:strings.Index(gitignoreTemplate, "\n")+1]
+	} else if !strings.HasSuffix(out, "\n") {
+		out += "\n"
+	}
+	out += strings.Join(missing, "\n") + "\n"
+	return missing, os.WriteFile(path, []byte(out), 0o644)
 }

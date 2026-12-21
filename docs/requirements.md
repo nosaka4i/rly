@@ -1,5 +1,9 @@
 # `rly` — requirements for the standalone Go rewrite
 
+**Status: reference doc.** Partly superseded on 2026-12-21 by [brainstorm.md](brainstorm.md)
+and [design.md](design.md): `rly bundle` is now `rly push`, `--no-push` is `--local`, single
+files go through `rly push --file`, and `rly pull` adds the Linux → Mac direction.
+
 Source: distilled from `tools/rly/rly.sh` in the `nosaka` monorepo (bash
 prototype, itself renamed from `metri`/`metry`/`tell`). That script is
 being treated as throwaway reference material, not something to port

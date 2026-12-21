@@ -1,4 +1,4 @@
-package main
+package cmd
 
 import (
 	"archive/tar"
@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -81,7 +82,7 @@ func clearEnv(t *testing.T) {
 // newProject creates root/.rly with the given config and config.local.
 func newProject(t *testing.T, config, local string) *Project {
 	root := t.TempDir()
-	p, err := initProject(root)
+	p, _, err := initProject(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,11 +147,50 @@ func TestDefaults(t *testing.T) {
 	if len(cfg.Logs) != 0 {
 		t.Errorf("there should be no default log source: %+v", cfg.Logs)
 	}
-	if cfg.Remote.Path != "~/.rly/inbox/"+filepath.Base(p.Root) {
-		t.Errorf("remote path = %s", cfg.Remote.Path)
-	}
 	if cfg.MaxBundleBytes != 50<<20 {
 		t.Errorf("max bundle bytes = %d", cfg.MaxBundleBytes)
+	}
+}
+
+func TestRemoteDefaults(t *testing.T) {
+	clearEnv(t)
+	p := newProject(t, "", "")
+	load := func() *Config {
+		cfg, err := loadConfig(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.applyDefaults(p)
+		return cfg
+	}
+
+	// Under $HOME: the remote root mirrors the path relative to home, and
+	// pushes land in its .rly/inbox.
+	t.Setenv("HOME", filepath.Dir(filepath.Dir(p.Root)))
+	rel := filepath.Base(filepath.Dir(p.Root)) + "/" + filepath.Base(p.Root)
+	if cfg := load(); cfg.Remote.Root != rel || cfg.Remote.Path != rel+"/.rly/inbox" {
+		t.Errorf("under home: root %q path %q, want %q", cfg.Remote.Root, cfg.Remote.Path, rel)
+	}
+
+	// Outside $HOME: nothing is derived, and a push says what to set.
+	t.Setenv("HOME", t.TempDir())
+	cfg := load()
+	if cfg.Remote.Root != "" || cfg.Remote.Path != "" {
+		t.Errorf("outside home: root %q path %q", cfg.Remote.Root, cfg.Remote.Path)
+	}
+	cfg.Remote.Target = "box"
+	if err := pushFile(cfg, p.ConfigFile, "x"); err == nil || !strings.Contains(err.Error(), "[remote] root") {
+		t.Errorf("want hint about [remote] root, got %v", err)
+	}
+
+	// An explicit root sets the default path; an explicit path wins.
+	os.WriteFile(p.localConfigFile(), []byte("[remote]\nroot = \"~/src/proj\"\n"), 0o644)
+	if cfg := load(); cfg.Remote.Path != "~/src/proj/.rly/inbox" {
+		t.Errorf("root-derived path = %q", cfg.Remote.Path)
+	}
+	os.WriteFile(p.localConfigFile(), []byte("[remote]\nroot = \"~/src/proj\"\npath = \"/srv/in\"\n"), 0o644)
+	if cfg := load(); cfg.Remote.Path != "/srv/in" {
+		t.Errorf("explicit path = %q", cfg.Remote.Path)
 	}
 }
 
@@ -190,7 +230,7 @@ func TestMaxBundleBytesPrecedence(t *testing.T) {
 func TestNoProject(t *testing.T) {
 	clearEnv(t)
 	t.Chdir(t.TempDir())
-	err := run([]string{"bundle", "--no-push"})
+	err := run([]string{"push", "--local"})
 	if err == nil || !strings.Contains(err.Error(), "rly init") {
 		t.Fatalf("want init hint, got %v", err)
 	}
@@ -243,13 +283,35 @@ func TestInit(t *testing.T) {
 	if b, _ := os.ReadFile(cfgFile); string(b) != "# mine\n" {
 		t.Fatal("init overwrote existing config")
 	}
+
+	// A project from an older rly gets the missing .gitignore lines, keeps
+	// its own, and its config stays untouched.
+	giPath := filepath.Join(root, ".rly", ".gitignore")
+	os.WriteFile(giPath, []byte("/staging/\n/config.local\n/mine\n"), 0o644)
+	if err := run([]string{"init"}); err != nil {
+		t.Fatalf("init on an old project should add gitignore lines: %v", err)
+	}
+	gi, _ = os.ReadFile(giPath)
+	for _, want := range []string{"/mine\n", "/inbox/\n", "/state.json\n", "/activity.log\n"} {
+		if !strings.Contains(string(gi), want) {
+			t.Errorf(".gitignore missing %q: %q", want, gi)
+		}
+	}
+	if strings.Count(string(gi), "/staging/") != 1 {
+		t.Errorf(".gitignore duplicated lines: %q", gi)
+	}
+	if b, _ := os.ReadFile(cfgFile); string(b) != "# mine\n" {
+		t.Fatal("init overwrote existing config")
+	}
 }
 
 // fakeSSH writes a script that ignores the host and runs the remote command
-// locally with HOME pointed at remoteHome.
+// locally in remoteHome, with HOME pointed at it, as sshd would. Like ssh,
+// it joins the remaining arguments into one command (rsync passes several).
 func fakeSSH(t *testing.T, remoteHome string) string {
 	p := filepath.Join(t.TempDir(), "fakessh")
-	script := fmt.Sprintf("#!/bin/sh\nshift\nHOME=%s exec sh -c \"$1\"\n", shellQuote(remoteHome))
+	h := shellQuote(remoteHome)
+	script := fmt.Sprintf("#!/bin/sh\nshift\ncd %s && HOME=%s exec sh -c \"$*\"\n", h, h)
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +366,7 @@ output = "fails.db"
 	os.WriteFile(filepath.Join(logs, "notes.txt"), []byte("x\n"), 0o644)
 
 	t.Chdir(logs) // discovery walks up; relative paths resolve from root
-	if err := run([]string{"bundle"}); err != nil {
+	if err := run([]string{"push"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -347,7 +409,7 @@ output = "fails.db"
 	// Single-file push mode.
 	src := filepath.Join(root, "out.txt")
 	os.WriteFile(src, []byte("hello"), 0o644)
-	if err := run([]string{"push", src, "--remote-path", "~/single"}); err != nil {
+	if err := run([]string{"push", "--file", src, "--remote-path", "~/single"}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := filepath.Glob(filepath.Join(remoteHome, "single", "*-out.txt"))
@@ -412,14 +474,14 @@ func TestPushWithoutProject(t *testing.T) {
 	src := filepath.Join(dir, "out.txt")
 	os.WriteFile(src, []byte("hi"), 0o644)
 
-	if err := run([]string{"push", src}); err == nil || !strings.Contains(err.Error(), "--remote") {
+	if err := run([]string{"push", "--file", src}); err == nil || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("want hint about --remote, got %v", err)
 	}
 	// No project means no config to name the fake ssh, so put it on PATH.
 	bin := t.TempDir()
 	os.Symlink(fakeSSH(t, remoteHome), filepath.Join(bin, "ssh"))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err := run([]string{"push", src, "--remote", "box"}); err != nil {
+	if err := run([]string{"push", "--file", src, "--remote", "box"}); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := filepath.Glob(filepath.Join(remoteHome, ".rly", "inbox", "*-out.txt")); len(got) != 1 {
@@ -515,7 +577,7 @@ func (e *incrementalEnv) state() *State {
 
 func TestIncrementalBundles(t *testing.T) {
 	e := newIncrementalEnv(t)
-	bundle := func(args ...string) error { return run(append([]string{"bundle"}, args...)) }
+	bundle := func(args ...string) error { return run(append([]string{"push"}, args...)) }
 
 	if err := bundle(); err != nil {
 		t.Fatal(err)
@@ -599,7 +661,7 @@ func TestIncrementalBundles(t *testing.T) {
 
 func TestFailedPushStaysPending(t *testing.T) {
 	e := newIncrementalEnv(t)
-	bundle := func(args ...string) error { return run(append([]string{"bundle"}, args...)) }
+	bundle := func(args ...string) error { return run(append([]string{"push"}, args...)) }
 	if err := bundle(); err != nil {
 		t.Fatal(err)
 	}
@@ -615,10 +677,10 @@ func TestFailedPushStaysPending(t *testing.T) {
 		t.Fatalf("state should advance with the bundle pending: %+v", st)
 	}
 
-	// --no-push adds a second pending bundle without trying to push.
+	// --local adds a second pending bundle without trying to push.
 	e.setSSH(e.goodSSH)
 	e.appendLog("6\n")
-	if err := bundle("--no-push"); err != nil {
+	if err := bundle("--local"); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(e.state().Pending); n != 2 {
@@ -707,7 +769,7 @@ func noTerminal(t *testing.T) {
 func TestBundleSizeLimit(t *testing.T) {
 	e := newIncrementalEnv(t)
 	t.Setenv("RLY_MAX_BUNDLE_BYTES", "1K")
-	bundle := func(args ...string) error { return run(append([]string{"bundle"}, args...)) }
+	bundle := func(args ...string) error { return run(append([]string{"push"}, args...)) }
 	lines := func(from, to int) string {
 		var b strings.Builder
 		for i := from; i <= to; i++ {
@@ -827,7 +889,7 @@ path = "missing/*.log"
 	writeFile(t, other, "o1\n")
 	t.Chdir(p.Root)
 
-	if err := run([]string{"bundle", "--no-push"}); err != nil {
+	if err := run([]string{"push", "--local"}); err != nil {
 		t.Fatal(err)
 	}
 	b := staged(t, p)
@@ -844,7 +906,7 @@ path = "missing/*.log"
 	// State is keyed by source path: renaming a log in the bundle resends
 	// nothing, and the next new line lands under the new name.
 	os.WriteFile(p.ConfigFile, []byte(config("renamed.log")), 0o644)
-	if err := run([]string{"bundle", "--no-push"}); err != nil {
+	if err := run([]string{"push", "--local"}); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(staged(t, p)); n != 1 {
@@ -853,7 +915,7 @@ path = "missing/*.log"
 	f, _ := os.OpenFile(other, os.O_APPEND|os.O_WRONLY, 0o644)
 	f.WriteString("o2\n")
 	f.Close()
-	if err := run([]string{"bundle", "--no-push"}); err != nil {
+	if err := run([]string{"push", "--local"}); err != nil {
 		t.Fatal(err)
 	}
 	if b := staged(t, p); len(b) != 2 || b[1]["logs/renamed.log"] != "o2\n" {
@@ -872,7 +934,7 @@ path = "b/*.log"
 	writeFile(t, filepath.Join(p.Root, "a", "server.log"), "a\n")
 	writeFile(t, filepath.Join(p.Root, "b", "server.log"), "b\n")
 	t.Chdir(p.Root)
-	err := run([]string{"bundle", "--no-push"})
+	err := run([]string{"push", "--local"})
 	if err == nil || !strings.Contains(err.Error(), "logs/server.log") || !strings.Contains(err.Error(), "name =") {
 		t.Fatalf("want collision error, got %v", err)
 	}
@@ -913,7 +975,7 @@ func TestLogOverride(t *testing.T) {
 	t.Chdir(filepath.Join(p.Root, "sub"))
 
 	// --log replaces the configured sources, relative to the cwd as typed.
-	if err := run([]string{"bundle", "--no-push", "--log", "b.log"}); err != nil {
+	if err := run([]string{"push", "--local", "--log", "b.log"}); err != nil {
 		t.Fatal(err)
 	}
 	b := staged(t, p)
@@ -941,5 +1003,265 @@ func TestLogOverride(t *testing.T) {
 	}
 	if len(cfg.Logs) != 1 || filepath.Base(cfg.Logs[0].Path) != "x.log" {
 		t.Fatalf("--log over RLY_LOGS: %+v", cfg.Logs)
+	}
+}
+
+func TestPushFileFlags(t *testing.T) {
+	e := newIncrementalEnv(t)
+	a := filepath.Join(e.p.Root, "a.txt")
+	b := filepath.Join(e.p.Root, "sub", "b.txt")
+	writeFile(t, a, "A")
+	writeFile(t, b, "B")
+
+	if err := run([]string{"push", a}); err == nil || !strings.Contains(err.Error(), "--file") {
+		t.Errorf("positional file: want --file hint, got %v", err)
+	}
+	for _, flag := range []string{"--full", "--local", "--yes"} {
+		if err := run([]string{"push", "--file", a, flag}); err == nil || !strings.Contains(err.Error(), "can't be combined") {
+			t.Errorf("--file with %s: got %v", flag, err)
+		}
+	}
+	if err := run([]string{"push", "--file", a, "--file", filepath.Join(e.p.Root, "a.txt")}); err == nil {
+		t.Error("two files with the same name should be refused")
+	}
+
+	// Several files in one run; no bundle is built.
+	if err := run([]string{"push", "--file", a, "--file", b}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if got, _ := filepath.Glob(filepath.Join(e.remoteHome, "inbox", "*-"+name)); len(got) != 1 {
+			t.Errorf("%s not pushed: %v", name, got)
+		}
+	}
+	if len(e.pushed()) != 0 || len(staged(t, e.p)) != 0 {
+		t.Error("push --file must not bundle")
+	}
+}
+
+func TestActivityLog(t *testing.T) {
+	e := newIncrementalEnv(t)
+	logPath := filepath.Join(e.p.RlyDir, activityName)
+	if err := run([]string{"push"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"push"}); err != nil { // nothing new
+		t.Fatal(err)
+	}
+	e.appendLog("3\n")
+	if err := run([]string{"push", "--local"}); err != nil {
+		t.Fatal(err)
+	}
+	failing := filepath.Join(t.TempDir(), "failssh")
+	os.WriteFile(failing, []byte("#!/bin/sh\ncat >/dev/null\nexit 1\n"), 0o755)
+	e.setSSH(failing)
+	run([]string{"push"})
+	writeFile(t, filepath.Join(e.p.Root, "note.txt"), "n")
+	e.setSSH(e.goodSSH)
+	if err := run([]string{"push", "--file", "note.txt"}); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	want := [][]string{
+		{"push", "ok", "-bundle.tar.gz", "→ box:~/inbox"},
+		{"push", "nothing", "nothing new since"},
+		{"push", "local", "kept locally (--local); 1 pending"},
+		{"push", "failed", "nothing new since", "1 pending"},
+		{"push --file", "ok", "note.txt", "→ box:~/inbox/"},
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("activity log has %d lines, want %d:\n%s", len(lines), len(want), data)
+	}
+	for i, parts := range want {
+		if _, err := time.Parse(time.RFC3339, strings.Fields(lines[i])[0]); err != nil {
+			t.Errorf("line %d: bad timestamp: %q", i, lines[i])
+		}
+		for _, p := range parts {
+			if !strings.Contains(lines[i], p) {
+				t.Errorf("line %d %q: missing %q", i, lines[i], p)
+			}
+		}
+	}
+}
+
+// pullEnv is a project whose "remote" is a local temp dir reached through
+// the fake ssh, with the project at proj/ under the remote home.
+type pullEnv struct {
+	p      *Project
+	remote string // the remote project root
+	opened []string
+}
+
+func newPullEnv(t *testing.T, pulls string) *pullEnv {
+	t.Helper()
+	if _, err := exec.LookPath("rsync"); err != nil {
+		t.Skip("rsync not installed")
+	}
+	clearEnv(t)
+	remoteHome := t.TempDir()
+	e := &pullEnv{remote: filepath.Join(remoteHome, "proj")}
+	e.p = newProject(t, "[remote]\ntarget = \"box\"\nroot = \"proj\"\n"+pulls,
+		fmt.Sprintf("[remote]\nssh = %q\n", fakeSSH(t, remoteHome)))
+	t.Chdir(e.p.Root)
+	old := openFunc
+	openFunc = func(dir string) error { e.opened = append(e.opened, dir); return nil }
+	t.Cleanup(func() { openFunc = old })
+	return e
+}
+
+func (e *pullEnv) remoteFile(t *testing.T, rel, content string) {
+	writeFile(t, filepath.Join(e.remote, rel), content)
+}
+
+func (e *pullEnv) local(rel string) (string, bool) {
+	b, err := os.ReadFile(filepath.Join(e.p.Root, rel))
+	return string(b), err == nil
+}
+
+const mockupsPull = `
+[[pull]]
+name = "mockups"
+path = ".mockups"
+to = ".mockups"
+types = ["html", ".png"]
+open = true
+`
+
+func TestPull(t *testing.T) {
+	e := newPullEnv(t, mockupsPull)
+	e.remoteFile(t, ".mockups/a-01.html", "<p>a</p>")
+	e.remoteFile(t, ".mockups/img/b.png", "png1")
+	e.remoteFile(t, ".mockups/make.sh", "rm -rf /")
+	e.remoteFile(t, ".mockups/scripts/gen.py", "x")
+
+	if err := run([]string{"pull"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := e.local(".mockups/a-01.html"); !ok || got != "<p>a</p>" {
+		t.Errorf("a-01.html = %q %v", got, ok)
+	}
+	if got, ok := e.local(".mockups/img/b.png"); !ok || got != "png1" {
+		t.Errorf("b.png = %q %v", got, ok)
+	}
+	if _, ok := e.local(".mockups/make.sh"); ok {
+		t.Error("make.sh is not whitelisted and must not be pulled")
+	}
+	if _, err := os.Stat(filepath.Join(e.p.Root, ".mockups", "scripts")); err == nil {
+		t.Error("folders with nothing whitelisted must not be created")
+	}
+	if len(e.opened) != 1 || e.opened[0] != filepath.Join(e.p.Root, ".mockups") {
+		t.Errorf("opened = %v", e.opened)
+	}
+
+	// Append-only: a file gone from the remote stays here; new and changed
+	// files arrive and are reported.
+	os.Remove(filepath.Join(e.remote, ".mockups", "a-01.html"))
+	e.remoteFile(t, ".mockups/a-02.html", "<p>a2</p>")
+	e.remoteFile(t, ".mockups/img/b.png", "png2!")
+	os.Chtimes(filepath.Join(e.remote, ".mockups", "img", "b.png"), time.Now(), time.Now().Add(time.Hour))
+	if err := run([]string{"pull"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.local(".mockups/a-01.html"); !ok {
+		t.Error("pull must never delete local files")
+	}
+	if got, _ := e.local(".mockups/a-02.html"); got != "<p>a2</p>" {
+		t.Errorf("a-02.html = %q", got)
+	}
+	if got, _ := e.local(".mockups/img/b.png"); got != "png2!" {
+		t.Errorf("updated b.png = %q", got)
+	}
+
+	log, _ := os.ReadFile(filepath.Join(e.p.RlyDir, activityName))
+	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "mockups: 2 new, 0 updated") ||
+		!strings.Contains(lines[1], "mockups: 1 new, 1 updated") || !strings.Contains(lines[1], "← box:proj/.mockups/") {
+		t.Errorf("activity log:\n%s", log)
+	}
+
+	// Nothing new is reported as such.
+	if err := run([]string{"pull"}); err != nil {
+		t.Fatal(err)
+	}
+	log, _ = os.ReadFile(filepath.Join(e.p.RlyDir, activityName))
+	if !strings.Contains(string(log), "mockups: nothing new") {
+		t.Errorf("activity log:\n%s", log)
+	}
+}
+
+func TestPullFailures(t *testing.T) {
+	e := newPullEnv(t, mockupsPull+`
+[[pull]]
+name = "missing"
+path = "nope"
+to = "out"
+types = ["txt"]
+`)
+	e.remoteFile(t, ".mockups/a.html", "a")
+	err := run([]string{"pull"})
+	if err == nil || !strings.Contains(err.Error(), "1 of 2") {
+		t.Fatalf("want one failed pull, got %v", err)
+	}
+	if _, ok := e.local(".mockups/a.html"); !ok {
+		t.Error("a failing entry must not stop the others")
+	}
+	log, _ := os.ReadFile(filepath.Join(e.p.RlyDir, activityName))
+	if !strings.Contains(string(log), "pull        failed   missing:") {
+		t.Errorf("activity log:\n%s", log)
+	}
+
+	// No entries, or no remote: clear errors before any transfer.
+	os.WriteFile(e.p.ConfigFile, []byte("[remote]\ntarget = \"box\"\n"), 0o644)
+	if err := run([]string{"pull"}); err == nil || !strings.Contains(err.Error(), "no [[pull]] entries") {
+		t.Errorf("no entries: %v", err)
+	}
+	os.WriteFile(e.p.ConfigFile, []byte(mockupsPull), 0o644)
+	if err := run([]string{"pull"}); err == nil || !strings.Contains(err.Error(), "no remote target") {
+		t.Errorf("no remote: %v", err)
+	}
+}
+
+func TestPullValidation(t *testing.T) {
+	clearEnv(t)
+	entry := func(extra string) string {
+		return "[[pull]]\nname = \"m\"\npath = \"a\"\nto = \"b\"\n" + extra
+	}
+	for _, c := range []struct{ config, want string }{
+		{entry(""), "has no types"},
+		{entry("types = []\n"), "has no types"},
+		{entry("types = [\"*.png\"]\n"), "plain file extension"},
+		{entry("types = [\"a/png\"]\n"), "plain file extension"},
+		{"[[pull]]\npath = \"a\"\nto = \"b\"\ntypes = [\"png\"]\n", "no name"},
+		{"[[pull]]\nname = \"m\"\nto = \"b\"\ntypes = [\"png\"]\n", "no path"},
+		{"[[pull]]\nname = \"m\"\npath = \"a\"\ntypes = [\"png\"]\n", "no to"},
+		{entry("types = [\"png\"]\n") + entry("types = [\"png\"]\n"), "two [[pull]] entries"},
+	} {
+		p := newProject(t, c.config, "")
+		if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("config %q: want error containing %q, got %v", c.config, c.want, err)
+		}
+	}
+	p := newProject(t, entry("types = [\".PNG\", \" svg \"]\n"), "")
+	cfg, err := loadConfig(p)
+	if err != nil || strings.Join(cfg.Pulls[0].Types, ",") != "PNG,svg" {
+		t.Errorf("types not normalized: %+v %v", cfg, err)
+	}
+}
+
+func TestRemotePullPath(t *testing.T) {
+	for _, c := range []struct{ root, path, want string }{
+		{"work/proj", ".mockups", "work/proj/.mockups/"},
+		{"~/work/proj/", ".mockups/", "work/proj/.mockups/"},
+		{"work/proj", "/srv/shared", "/srv/shared/"},
+		{"work/proj", "~/elsewhere", "elsewhere/"},
+	} {
+		if got := remotePullPath(c.root, c.path); got != c.want {
+			t.Errorf("remotePullPath(%q, %q) = %q, want %q", c.root, c.path, got, c.want)
+		}
 	}
 }

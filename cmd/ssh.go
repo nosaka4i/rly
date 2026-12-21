@@ -1,4 +1,4 @@
-package main
+package cmd
 
 import (
 	"errors"
@@ -27,6 +27,9 @@ func remoteDirExpr(p string) string {
 func pushFile(cfg *Config, local, remoteName string) error {
 	if cfg.Remote.Target == "" {
 		return errors.New("no remote target configured (set [remote] target in config, $RLY_REMOTE, or --remote)")
+	}
+	if cfg.Remote.Path == "" {
+		return errors.New("no remote path: the project isn't under $HOME, so its place on the remote can't be derived\nset [remote] root or path in .rly/config.local (or --remote-path)")
 	}
 	f, err := os.Open(local)
 	if err != nil {
