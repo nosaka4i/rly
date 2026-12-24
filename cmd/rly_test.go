@@ -10,10 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/BurntSushi/toml"
 )
 
 func TestParseSize(t *testing.T) {
@@ -82,14 +85,13 @@ func clearEnv(t *testing.T) {
 // newProject creates root/.rly with the given config and config.local.
 func newProject(t *testing.T, config, local string) *Project {
 	root := t.TempDir()
-	p, _, err := initProject(root)
+	r, err := initProject(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	p := r.p
 	os.WriteFile(p.ConfigFile, []byte(config), 0o644)
-	if local != "" {
-		os.WriteFile(p.localConfigFile(), []byte(local), 0o644)
-	}
+	os.WriteFile(p.localConfigFile(), []byte(local), 0o644)
 	return p
 }
 
@@ -100,15 +102,15 @@ staging_dir = "out"
 max_bundle_bytes = 1000
 [remote]
 target = "filehost"
-path = "/file/path"
-[[logs]]
+root = "~/file/root"
+[[log]]
 path = "logs/*.log"
 skip = ["a", "b"]
 `, `
 max_bundle_bytes = "2K"
 [remote]
 target = "localhost"
-[[logs]]
+[[log]]
 path = "logs"
 skip = ["c"]
 `)
@@ -118,7 +120,7 @@ skip = ["c"]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Remote.Target != "localhost" || cfg.Remote.Path != "/file/path" || len(cfg.Logs) != 1 || len(cfg.Logs[0].Skip) != 1 || cfg.MaxBundleBytes != 2048 {
+	if cfg.Remote.Target != "localhost" || cfg.Remote.Root != "~/file/root" || len(cfg.Logs) != 1 || len(cfg.Logs[0].Skip) != 1 || cfg.MaxBundleBytes != 2048 {
 		t.Fatalf("config.local overlay wrong: %+v", cfg)
 	}
 	if err := cfg.applyOverrides(Overrides{Remote: "flaghost"}); err != nil {
@@ -152,45 +154,57 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
-func TestRemoteDefaults(t *testing.T) {
+func TestPushDest(t *testing.T) {
 	clearEnv(t)
 	p := newProject(t, "", "")
-	load := func() *Config {
+	load := func(o Overrides) *Config {
 		cfg, err := loadConfig(p)
 		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.applyOverrides(o); err != nil {
 			t.Fatal(err)
 		}
 		cfg.applyDefaults(p)
 		return cfg
 	}
 
-	// Under $HOME: the remote root mirrors the path relative to home, and
-	// pushes land in its .rly/inbox.
-	t.Setenv("HOME", filepath.Dir(filepath.Dir(p.Root)))
-	rel := filepath.Base(filepath.Dir(p.Root)) + "/" + filepath.Base(p.Root)
-	if cfg := load(); cfg.Remote.Root != rel || cfg.Remote.Path != rel+"/.rly/inbox" {
-		t.Errorf("under home: root %q path %q, want %q", cfg.Remote.Root, cfg.Remote.Path, rel)
-	}
-
-	// Outside $HOME: nothing is derived, and a push says what to set.
-	t.Setenv("HOME", t.TempDir())
-	cfg := load()
-	if cfg.Remote.Root != "" || cfg.Remote.Path != "" {
-		t.Errorf("outside home: root %q path %q", cfg.Remote.Root, cfg.Remote.Path)
-	}
-	cfg.Remote.Target = "box"
-	if err := pushFile(cfg, p.ConfigFile, "x"); err == nil || !strings.Contains(err.Error(), "[remote] root") {
+	// No root is never guessed at push time: the error says how to set it.
+	if _, err := load(Overrides{}).pushDest(p, bundlesName); err == nil || !strings.Contains(err.Error(), "[remote] root") || !strings.Contains(err.Error(), "rly init") {
 		t.Errorf("want hint about [remote] root, got %v", err)
 	}
 
-	// An explicit root sets the default path; an explicit path wins.
-	os.WriteFile(p.localConfigFile(), []byte("[remote]\nroot = \"~/src/proj\"\n"), 0o644)
-	if cfg := load(); cfg.Remote.Path != "~/src/proj/.rly/inbox" {
-		t.Errorf("root-derived path = %q", cfg.Remote.Path)
+	// With a root, bundles and files land in their .rly/ folders under it,
+	// and the root itself is what must exist on the remote.
+	os.WriteFile(p.localConfigFile(), []byte("[remote]\nroot = \"~/src/proj/\"\n"), 0o644)
+	cfg := load(Overrides{})
+	for kind, want := range map[string]string{bundlesName: "~/src/proj/.rly/bundles", filesName: "~/src/proj/.rly/files"} {
+		if d, err := cfg.pushDest(p, kind); err != nil || d.dir != want || d.root != "~/src/proj" {
+			t.Errorf("%s: %+v %v, want %s", kind, d, err, want)
+		}
 	}
-	os.WriteFile(p.localConfigFile(), []byte("[remote]\nroot = \"~/src/proj\"\npath = \"/srv/in\"\n"), 0o644)
-	if cfg := load(); cfg.Remote.Path != "/srv/in" {
-		t.Errorf("explicit path = %q", cfg.Remote.Path)
+
+	// --remote-path wins for one run, used as-is, with no root check.
+	if d, _ := load(Overrides{RemotePath: "/srv/in/"}).pushDest(p, bundlesName); d.dir != "/srv/in" || d.root != "" {
+		t.Errorf("--remote-path: %+v", d)
+	}
+	// Outside any project, push --file lands in ~/.rly/files.
+	if d, _ := (&Config{}).pushDest(nil, filesName); d.dir != "~/.rly/files" || d.root != "" {
+		t.Errorf("project-less: %+v", d)
+	}
+}
+
+func TestGuessRemoteRoot(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if got := guessRemoteRoot(filepath.Join(home, "work", "proj")); got != "~/work/proj" {
+		t.Errorf("under home: %q", got)
+	}
+	if got := guessRemoteRoot(t.TempDir()); got != "" {
+		t.Errorf("outside home: %q", got)
+	}
+	if got := guessRemoteRoot(home); got != "" {
+		t.Errorf("home itself: %q", got)
 	}
 }
 
@@ -255,44 +269,67 @@ func TestFindProjectFromSubdir(t *testing.T) {
 
 func TestInit(t *testing.T) {
 	clearEnv(t)
-	root := t.TempDir()
-	os.Mkdir(filepath.Join(root, ".git"), 0o755)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root := filepath.Join(home, "work", "proj")
+	os.MkdirAll(filepath.Join(root, ".git"), 0o755)
 	sub := filepath.Join(root, "pkg")
 	os.Mkdir(sub, 0o755)
 	t.Chdir(sub)
 	if err := run([]string{"init"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{".rly/config", ".rly/.gitignore", ".rly/staging"} {
+	for _, f := range []string{".rly/config", ".rly/config.local", ".rly/.gitignore", ".rly/staging"} {
 		if _, err := os.Stat(filepath.Join(root, f)); err != nil {
 			t.Errorf("init should create %s at the git root: %v", f, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(root, ".rly", "logs")); err == nil {
-		t.Error("init should not create .rly/logs")
-	}
 	gi, _ := os.ReadFile(filepath.Join(root, ".rly", ".gitignore"))
-	if strings.Contains(string(gi), "/logs/") || !strings.Contains(string(gi), "/staging/") {
+	if string(gi) != gitignoreTemplate {
 		t.Errorf(".gitignore = %q", gi)
 	}
+	// The remote root is guessed into config.local, and the result loads.
+	p, err := findProject("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(p)
+	if err != nil || cfg.Remote.Root != "~/work/proj" {
+		t.Fatalf("root from init = %q, %v", cfg.Remote.Root, err)
+	}
+	// The template's commented examples, uncommented, use only known keys.
+	example := regexp.MustCompile(`^# (\[|[a-z_]+ += )`)
+	var lines []string
+	for _, l := range strings.Split(configTemplate, "\n") {
+		if example.MatchString(l) {
+			l = strings.TrimPrefix(l, "# ")
+		}
+		lines = append(lines, l)
+	}
+	md, err := toml.Decode(strings.Join(lines, "\n"), &Config{})
+	if err != nil || len(md.Undecoded()) > 0 || len(md.Keys()) < 20 {
+		t.Errorf("config template examples: %v, unknown %v, %d keys", err, md.Undecoded(), len(md.Keys()))
+	}
+
 	cfgFile := filepath.Join(root, ".rly", "config")
 	os.WriteFile(cfgFile, []byte("# mine\n"), 0o644)
-	if err := run([]string{"init"}); err == nil {
-		t.Fatal("second init should refuse")
+	if err := run([]string{"init"}); err == nil || !strings.Contains(err.Error(), "nothing to add") {
+		t.Fatalf("second init should refuse, got %v", err)
 	}
 	if b, _ := os.ReadFile(cfgFile); string(b) != "# mine\n" {
 		t.Fatal("init overwrote existing config")
 	}
 
-	// A project from an older rly gets the missing .gitignore lines, keeps
-	// its own, and its config stays untouched.
+	// A project from an older rly gets the missing .gitignore lines and
+	// keeps its own; a missing config.local is created; config stays.
 	giPath := filepath.Join(root, ".rly", ".gitignore")
 	os.WriteFile(giPath, []byte("/staging/\n/config.local\n/mine\n"), 0o644)
+	os.Remove(filepath.Join(root, ".rly", "config.local"))
 	if err := run([]string{"init"}); err != nil {
-		t.Fatalf("init on an old project should add gitignore lines: %v", err)
+		t.Fatalf("init on an old project should fill gaps: %v", err)
 	}
 	gi, _ = os.ReadFile(giPath)
-	for _, want := range []string{"/mine\n", "/inbox/\n", "/state.json\n", "/activity.log\n"} {
+	for _, want := range []string{"/mine\n", "/*\n", "!/config\n", "!/.gitignore\n"} {
 		if !strings.Contains(string(gi), want) {
 			t.Errorf(".gitignore missing %q: %q", want, gi)
 		}
@@ -302,6 +339,16 @@ func TestInit(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(cfgFile); string(b) != "# mine\n" {
 		t.Fatal("init overwrote existing config")
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, ".rly", "config.local")); !strings.Contains(string(b), `root = "~/work/proj"`) {
+		t.Errorf("config.local = %q", b)
+	}
+
+	// An existing config.local is never edited, only reported if it has no root.
+	os.WriteFile(filepath.Join(root, ".rly", "config.local"), []byte("[remote]\nssh = \"ssh\"\n"), 0o644)
+	r, err := initProject(root)
+	if err != nil || !r.localLacksRoot || r.root != "~/work/proj" || r.nothing() {
+		t.Errorf("config.local without root: %+v %v", r, err)
 	}
 }
 
@@ -331,11 +378,12 @@ func TestBundleEndToEnd(t *testing.T) {
 	defer srv.Close()
 
 	remoteHome := t.TempDir()
+	os.Mkdir(filepath.Join(remoteHome, "proj"), 0o755)
 	p := newProject(t, fmt.Sprintf(`
 [remote]
 target = "box"
-path = "~/inbox"
-[[logs]]
+root = "~/proj"
+[[log]]
 path = "logs/*.log"
 skip = ["noisy"]
 [[http]]
@@ -370,7 +418,7 @@ output = "fails.db"
 		t.Fatal(err)
 	}
 
-	pushed, _ := filepath.Glob(filepath.Join(remoteHome, "inbox", "*-bundle.tar.gz"))
+	pushed, _ := filepath.Glob(filepath.Join(remoteHome, "proj", ".rly", "bundles", "*-bundle.tar.gz"))
 	if len(pushed) != 1 {
 		t.Fatalf("expected one pushed bundle, got %v", pushed)
 	}
@@ -424,6 +472,31 @@ output = "fails.db"
 	}
 	if _, err := time.Parse(timestampLayout, strings.TrimSuffix(filepath.Base(got[0]), "-out.txt")); err != nil {
 		t.Errorf("bad timestamp prefix: %v", err)
+	}
+
+	// Without --remote-path, files land in <root>/.rly/files.
+	if err := run([]string{"push", "--file", src}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := filepath.Glob(filepath.Join(remoteHome, "proj", ".rly", "files", "*-out.txt")); len(got) != 1 {
+		t.Fatalf("push --file: %v", got)
+	}
+
+	// A --remote-path that can't be created gets the explicit-path hint.
+	os.WriteFile(filepath.Join(remoteHome, "blocker"), nil, 0o644)
+	err := run([]string{"push", "--file", src, "--remote-path", "~/blocker/sub"})
+	if err == nil || !strings.Contains(err.Error(), "couldn't be created") || !strings.Contains(err.Error(), "explicit path on the remote side") {
+		t.Errorf("want explicit-path hint, got %v", err)
+	}
+
+	// A root missing on the remote fails, and creates nothing there.
+	os.WriteFile(p.ConfigFile, []byte("[remote]\ntarget = \"box\"\nroot = \"~/gone\"\n"), 0o644)
+	err = run([]string{"push", "--file", src})
+	if err == nil || !strings.Contains(err.Error(), "~/gone doesn't exist there") || !strings.Contains(err.Error(), "[remote] root") {
+		t.Errorf("want missing-root error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(remoteHome, "gone")); err == nil {
+		t.Error("a missing root must not be created")
 	}
 }
 
@@ -484,8 +557,8 @@ func TestPushWithoutProject(t *testing.T) {
 	if err := run([]string{"push", "--file", src, "--remote", "box"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := filepath.Glob(filepath.Join(remoteHome, ".rly", "inbox", "*-out.txt")); len(got) != 1 {
-		t.Fatalf("expected file in ~/.rly/inbox, got %v", got)
+	if got, _ := filepath.Glob(filepath.Join(remoteHome, ".rly", "files", "*-out.txt")); len(got) != 1 {
+		t.Fatalf("expected file in ~/.rly/files, got %v", got)
 	}
 }
 
@@ -510,11 +583,12 @@ func newIncrementalEnv(t *testing.T) *incrementalEnv {
 	t.Cleanup(srv.Close)
 	e := &incrementalEnv{t: t, body: &body, remoteHome: t.TempDir()}
 	e.goodSSH = fakeSSH(t, e.remoteHome)
+	os.Mkdir(filepath.Join(e.remoteHome, "proj"), 0o755)
 	e.p = newProject(t, fmt.Sprintf(`
 [remote]
 target = "box"
-path = "~/inbox"
-[[logs]]
+root = "~/proj"
+[[log]]
 path = "logs/*.log"
 [[http]]
 name = "health"
@@ -554,7 +628,7 @@ func (e *incrementalEnv) appendLog(s string) {
 // pushed returns the remote bundles' contents in push order (names sort by
 // time), each keyed by path inside the bundle.
 func (e *incrementalEnv) pushed() []map[string]string {
-	paths, _ := filepath.Glob(filepath.Join(e.remoteHome, "inbox", "*-bundle.tar.gz"))
+	paths, _ := filepath.Glob(filepath.Join(e.remoteHome, "proj", ".rly", "bundles", "*-bundle.tar.gz"))
 	sort.Strings(paths)
 	var out []map[string]string
 	for _, p := range paths {
@@ -872,13 +946,13 @@ func TestLogSources(t *testing.T) {
 	clearEnv(t)
 	config := func(otherName string) string {
 		return fmt.Sprintf(`
-[[logs]]
+[[log]]
 path = "logs/*.log"
 skip = ["noisy"]
-[[logs]]
+[[log]]
 path = "other/server.log"
 name = %q
-[[logs]]
+[[log]]
 path = "missing/*.log"
 `, otherName)
 	}
@@ -926,9 +1000,9 @@ path = "missing/*.log"
 func TestLogSourceNameCollision(t *testing.T) {
 	clearEnv(t)
 	p := newProject(t, `
-[[logs]]
+[[log]]
 path = "a/server.log"
-[[logs]]
+[[log]]
 path = "b/*.log"
 `, "")
 	writeFile(t, filepath.Join(p.Root, "a", "server.log"), "a\n")
@@ -949,10 +1023,9 @@ path = "b/*.log"
 func TestLogSourceValidation(t *testing.T) {
 	clearEnv(t)
 	for _, c := range []struct{ config, want string }{
-		{"[[logs]]\npath = \"logs/*.log\"\nname = \"x.log\"\n", "is a glob"},
-		{"[[logs]]\nname = \"x.log\"\n", "no path"},
-		{"[[logs]]\npath = \"a.log\"\nname = \"sub/x.log\"\n", "plain file name"},
-		{"[logs]\ndir = \"logs\"\npattern = \"*.log\"\n", "[[logs]]"},
+		{"[[log]]\npath = \"logs/*.log\"\nname = \"x.log\"\n", "is a glob"},
+		{"[[log]]\nname = \"x.log\"\n", "no path"},
+		{"[[log]]\npath = \"a.log\"\nname = \"sub/x.log\"\n", "plain file name"},
 	} {
 		p := newProject(t, c.config, "")
 		_, err := loadConfig(p)
@@ -960,16 +1033,27 @@ func TestLogSourceValidation(t *testing.T) {
 			t.Errorf("config %q: want error containing %q, got %v", c.config, c.want, err)
 		}
 	}
-	// The old table is caught in config.local too.
-	p := newProject(t, "", "[logs]\ndir = \"logs\"\n")
-	if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), "config.local") {
-		t.Errorf("old [logs] in config.local: %v", err)
+}
+
+func TestUnknownKeys(t *testing.T) {
+	clearEnv(t)
+	for _, c := range []struct{ config, local, want string }{
+		{"[[logs]]\npath = \"a.log\"\n", "", "config: unknown key logs"},
+		{"[remote]\npath = \"~/in\"\n", "", "unknown key remote.path"},
+		{"[[pull]]\nname = \"m\"\ntyps = [\"png\"]\n", "", "unknown key pull.typs"},
+		{"", "[remote]\nroot = \"~/p\"\ntarget = 1\n", "config.local"},
+		{"", "stagin_dir = \"x\"\n", "config.local: unknown key stagin_dir"},
+	} {
+		p := newProject(t, c.config, c.local)
+		if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("config %q / local %q: want error containing %q, got %v", c.config, c.local, c.want, err)
+		}
 	}
 }
 
 func TestLogOverride(t *testing.T) {
 	clearEnv(t)
-	p := newProject(t, "[[logs]]\npath = \"logs/*.log\"\n", "")
+	p := newProject(t, "[[log]]\npath = \"logs/*.log\"\n", "")
 	writeFile(t, filepath.Join(p.Root, "logs", "a.log"), "a\n")
 	writeFile(t, filepath.Join(p.Root, "sub", "b.log"), "b\n")
 	t.Chdir(filepath.Join(p.Root, "sub"))
@@ -1030,7 +1114,7 @@ func TestPushFileFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"a.txt", "b.txt"} {
-		if got, _ := filepath.Glob(filepath.Join(e.remoteHome, "inbox", "*-"+name)); len(got) != 1 {
+		if got, _ := filepath.Glob(filepath.Join(e.remoteHome, "proj", ".rly", "files", "*-"+name)); len(got) != 1 {
 			t.Errorf("%s not pushed: %v", name, got)
 		}
 	}
@@ -1068,11 +1152,11 @@ func TestActivityLog(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	want := [][]string{
-		{"push", "ok", "-bundle.tar.gz", "→ box:~/inbox"},
+		{"push", "ok", "-bundle.tar.gz", "→ box:~/proj/.rly/bundles/"},
 		{"push", "nothing", "nothing new since"},
 		{"push", "local", "kept locally (--local); 1 pending"},
 		{"push", "failed", "nothing new since", "1 pending"},
-		{"push --file", "ok", "note.txt", "→ box:~/inbox/"},
+		{"push --file", "ok", "note.txt", "→ box:~/proj/.rly/files/"},
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("activity log has %d lines, want %d:\n%s", len(lines), len(want), data)
@@ -1105,6 +1189,7 @@ func newPullEnv(t *testing.T, pulls string) *pullEnv {
 	clearEnv(t)
 	remoteHome := t.TempDir()
 	e := &pullEnv{remote: filepath.Join(remoteHome, "proj")}
+	os.MkdirAll(e.remote, 0o755)
 	e.p = newProject(t, "[remote]\ntarget = \"box\"\nroot = \"proj\"\n"+pulls,
 		fmt.Sprintf("[remote]\nssh = %q\n", fakeSSH(t, remoteHome)))
 	t.Chdir(e.p.Root)
@@ -1123,96 +1208,113 @@ func (e *pullEnv) local(rel string) (string, bool) {
 	return string(b), err == nil
 }
 
-const mockupsPull = `
+const mocksPull = `
 [[pull]]
-name = "mockups"
-path = ".mockups"
-to = ".mockups"
+name = "mocks"
 types = ["html", ".png"]
 open = true
 `
 
 func TestPull(t *testing.T) {
-	e := newPullEnv(t, mockupsPull)
-	e.remoteFile(t, ".mockups/a-01.html", "<p>a</p>")
-	e.remoteFile(t, ".mockups/img/b.png", "png1")
-	e.remoteFile(t, ".mockups/make.sh", "rm -rf /")
-	e.remoteFile(t, ".mockups/scripts/gen.py", "x")
+	e := newPullEnv(t, mocksPull)
+	e.remoteFile(t, ".rly/mocks/a-01.html", "<p>a</p>")
+	e.remoteFile(t, ".rly/mocks/img/b.png", "png1")
+	e.remoteFile(t, ".rly/mocks/make.sh", "rm -rf /")
+	e.remoteFile(t, ".rly/mocks/scripts/gen.py", "x")
 
 	if err := run([]string{"pull"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := e.local(".mockups/a-01.html"); !ok || got != "<p>a</p>" {
+	if got, ok := e.local(".rly/mocks/a-01.html"); !ok || got != "<p>a</p>" {
 		t.Errorf("a-01.html = %q %v", got, ok)
 	}
-	if got, ok := e.local(".mockups/img/b.png"); !ok || got != "png1" {
+	if got, ok := e.local(".rly/mocks/img/b.png"); !ok || got != "png1" {
 		t.Errorf("b.png = %q %v", got, ok)
 	}
-	if _, ok := e.local(".mockups/make.sh"); ok {
+	if _, ok := e.local(".rly/mocks/make.sh"); ok {
 		t.Error("make.sh is not whitelisted and must not be pulled")
 	}
-	if _, err := os.Stat(filepath.Join(e.p.Root, ".mockups", "scripts")); err == nil {
+	if _, err := os.Stat(filepath.Join(e.p.RlyDir, "mocks", "scripts")); err == nil {
 		t.Error("folders with nothing whitelisted must not be created")
 	}
-	if len(e.opened) != 1 || e.opened[0] != filepath.Join(e.p.Root, ".mockups") {
+	if len(e.opened) != 1 || e.opened[0] != filepath.Join(e.p.RlyDir, "mocks") {
 		t.Errorf("opened = %v", e.opened)
 	}
 
 	// Append-only: a file gone from the remote stays here; new and changed
 	// files arrive and are reported.
-	os.Remove(filepath.Join(e.remote, ".mockups", "a-01.html"))
-	e.remoteFile(t, ".mockups/a-02.html", "<p>a2</p>")
-	e.remoteFile(t, ".mockups/img/b.png", "png2!")
-	os.Chtimes(filepath.Join(e.remote, ".mockups", "img", "b.png"), time.Now(), time.Now().Add(time.Hour))
+	os.Remove(filepath.Join(e.remote, ".rly", "mocks", "a-01.html"))
+	e.remoteFile(t, ".rly/mocks/a-02.html", "<p>a2</p>")
+	e.remoteFile(t, ".rly/mocks/img/b.png", "png2!")
+	os.Chtimes(filepath.Join(e.remote, ".rly", "mocks", "img", "b.png"), time.Now(), time.Now().Add(time.Hour))
 	if err := run([]string{"pull"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := e.local(".mockups/a-01.html"); !ok {
+	if _, ok := e.local(".rly/mocks/a-01.html"); !ok {
 		t.Error("pull must never delete local files")
 	}
-	if got, _ := e.local(".mockups/a-02.html"); got != "<p>a2</p>" {
+	if got, _ := e.local(".rly/mocks/a-02.html"); got != "<p>a2</p>" {
 		t.Errorf("a-02.html = %q", got)
 	}
-	if got, _ := e.local(".mockups/img/b.png"); got != "png2!" {
+	if got, _ := e.local(".rly/mocks/img/b.png"); got != "png2!" {
 		t.Errorf("updated b.png = %q", got)
 	}
 
 	log, _ := os.ReadFile(filepath.Join(e.p.RlyDir, activityName))
 	lines := strings.Split(strings.TrimSpace(string(log)), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], "mockups: 2 new, 0 updated") ||
-		!strings.Contains(lines[1], "mockups: 1 new, 1 updated") || !strings.Contains(lines[1], "← box:proj/.mockups/") {
+	if len(lines) != 2 || !strings.Contains(lines[0], "mocks: 2 new, 0 updated") ||
+		!strings.Contains(lines[1], "mocks: 1 new, 1 updated") || !strings.Contains(lines[1], "← box:proj/.rly/mocks/") {
 		t.Errorf("activity log:\n%s", log)
 	}
 
-	// Nothing new is reported as such.
+	// Nothing new is reported as such, and doesn't open the folder.
 	if err := run([]string{"pull"}); err != nil {
 		t.Fatal(err)
 	}
 	log, _ = os.ReadFile(filepath.Join(e.p.RlyDir, activityName))
-	if !strings.Contains(string(log), "mockups: nothing new") {
-		t.Errorf("activity log:\n%s", log)
+	if !strings.Contains(string(log), "mocks: nothing new") || len(e.opened) != 2 {
+		t.Errorf("opened %v, activity log:\n%s", e.opened, log)
 	}
 }
 
 func TestPullFailures(t *testing.T) {
-	e := newPullEnv(t, mockupsPull+`
+	e := newPullEnv(t, mocksPull+`
 [[pull]]
-name = "missing"
-path = "nope"
-to = "out"
+name = "docs"
+types = ["txt"]
+
+[[pull]]
+name = "later"
 types = ["txt"]
 `)
-	e.remoteFile(t, ".mockups/a.html", "a")
+	e.remoteFile(t, ".rly/mocks/a.html", "a")
+	e.remoteFile(t, ".rly/docs/d.txt", "d")
+	// An unreadable remote folder makes rsync fail for that entry only.
+	docs := filepath.Join(e.remote, ".rly", "docs")
+	os.Chmod(docs, 0o000)
+	t.Cleanup(func() { os.Chmod(docs, 0o755) })
 	err := run([]string{"pull"})
-	if err == nil || !strings.Contains(err.Error(), "1 of 2") {
+	if err == nil || !strings.Contains(err.Error(), "1 of 3") {
 		t.Fatalf("want one failed pull, got %v", err)
 	}
-	if _, ok := e.local(".mockups/a.html"); !ok {
+	if _, ok := e.local(".rly/mocks/a.html"); !ok {
 		t.Error("a failing entry must not stop the others")
 	}
 	log, _ := os.ReadFile(filepath.Join(e.p.RlyDir, activityName))
-	if !strings.Contains(string(log), "pull        failed   missing:") {
-		t.Errorf("activity log:\n%s", log)
+	// A folder not on the remote yet is not a failure.
+	for _, want := range []string{"pull        failed   docs:", "later: nothing yet (no .rly/later/ on box)"} {
+		if !strings.Contains(string(log), want) {
+			t.Errorf("activity log missing %q:\n%s", want, log)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.p.RlyDir, "later")); err == nil {
+		t.Error("a pull with nothing on the remote must not create its folder")
+	}
+
+	// A remote root that doesn't exist fails up front.
+	os.WriteFile(e.p.localConfigFile(), []byte(strings.Replace(mustRead(t, e.p.localConfigFile()), "[remote]\n", "[remote]\nroot = \"gone\"\n", 1)), 0o644)
+	if err := run([]string{"pull"}); err == nil || !strings.Contains(err.Error(), "gone doesn't exist there") {
+		t.Errorf("missing root: %v", err)
 	}
 
 	// No entries, or no remote: clear errors before any transfer.
@@ -1220,25 +1322,36 @@ types = ["txt"]
 	if err := run([]string{"pull"}); err == nil || !strings.Contains(err.Error(), "no [[pull]] entries") {
 		t.Errorf("no entries: %v", err)
 	}
-	os.WriteFile(e.p.ConfigFile, []byte(mockupsPull), 0o644)
+	os.WriteFile(e.p.ConfigFile, []byte(mocksPull), 0o644)
 	if err := run([]string{"pull"}); err == nil || !strings.Contains(err.Error(), "no remote target") {
 		t.Errorf("no remote: %v", err)
 	}
 }
 
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestPullValidation(t *testing.T) {
 	clearEnv(t)
 	entry := func(extra string) string {
-		return "[[pull]]\nname = \"m\"\npath = \"a\"\nto = \"b\"\n" + extra
+		return "[[pull]]\nname = \"m\"\n" + extra
 	}
 	for _, c := range []struct{ config, want string }{
 		{entry(""), "has no types"},
 		{entry("types = []\n"), "has no types"},
 		{entry("types = [\"*.png\"]\n"), "plain file extension"},
 		{entry("types = [\"a/png\"]\n"), "plain file extension"},
-		{"[[pull]]\npath = \"a\"\nto = \"b\"\ntypes = [\"png\"]\n", "no name"},
-		{"[[pull]]\nname = \"m\"\nto = \"b\"\ntypes = [\"png\"]\n", "no path"},
-		{"[[pull]]\nname = \"m\"\npath = \"a\"\ntypes = [\"png\"]\n", "no to"},
+		{"[[pull]]\ntypes = [\"png\"]\n", "no name"},
+		{"[[pull]]\nname = \"a/b\"\ntypes = [\"png\"]\n", "plain folder name"},
+		{"[[pull]]\nname = \"..\"\ntypes = [\"png\"]\n", "plain folder name"},
+		{"[[pull]]\nname = \"files\"\ntypes = [\"png\"]\n", "reserved name"},
+		{"[[pull]]\nname = \"m\"\npath = \"a\"\ntypes = [\"png\"]\n", "unknown key pull.path"},
 		{entry("types = [\"png\"]\n") + entry("types = [\"png\"]\n"), "two [[pull]] entries"},
 	} {
 		p := newProject(t, c.config, "")
@@ -1254,14 +1367,14 @@ func TestPullValidation(t *testing.T) {
 }
 
 func TestRemotePullPath(t *testing.T) {
-	for _, c := range []struct{ root, path, want string }{
-		{"work/proj", ".mockups", "work/proj/.mockups/"},
-		{"~/work/proj/", ".mockups/", "work/proj/.mockups/"},
-		{"work/proj", "/srv/shared", "/srv/shared/"},
-		{"work/proj", "~/elsewhere", "elsewhere/"},
+	for _, c := range []struct{ root, name, want string }{
+		{"work/proj", "mocks", "work/proj/.rly/mocks/"},
+		{"~/work/proj/", "mocks", "work/proj/.rly/mocks/"},
+		{"/srv/proj", "docs", "/srv/proj/.rly/docs/"},
+		{"~", "m", ".rly/m/"},
 	} {
-		if got := remotePullPath(c.root, c.path); got != c.want {
-			t.Errorf("remotePullPath(%q, %q) = %q, want %q", c.root, c.path, got, c.want)
+		if got := remotePullPath(c.root, c.name); got != c.want {
+			t.Errorf("remotePullPath(%q, %q) = %q, want %q", c.root, c.name, got, c.want)
 		}
 	}
 }

@@ -1,6 +1,6 @@
 # Relaying dev logs, state and mockups between machines
 
-**Status: built — see [main.go](../main.go) and [cmd/](../cmd): one file per subcommand ([root.go](../cmd/root.go), [push.go](../cmd/push.go), [pull.go](../cmd/pull.go), [init.go](../cmd/init.go), [config.go](../cmd/config.go), [version.go](../cmd/version.go)) plus [bundle.go](../cmd/bundle.go), [state.go](../cmd/state.go), [project.go](../cmd/project.go), [ssh.go](../cmd/ssh.go), [activity.go](../cmd/activity.go), [size.go](../cmd/size.go), [fileid_unix.go](../cmd/fileid_unix.go). The 2026-12 changes (`bundle` → `push`, `push FILE` → `push --file`, `rly pull`, `.rly/activity.log`, in-repo inbox) were built 2026-12-21 and pass the tests here, but haven't yet been run against the real Mac ↔ `nosaka` pair; decided in [brainstorm.md](brainstorm.md).**
+**Status: built — see [main.go](../main.go) and [cmd/](../cmd): one file per subcommand ([root.go](../cmd/root.go), [push.go](../cmd/push.go), [pull.go](../cmd/pull.go), [init.go](../cmd/init.go), [config.go](../cmd/config.go), [version.go](../cmd/version.go)) plus [bundle.go](../cmd/bundle.go), [state.go](../cmd/state.go), [project.go](../cmd/project.go), [ssh.go](../cmd/ssh.go), [activity.go](../cmd/activity.go), [size.go](../cmd/size.go), [fileid_unix.go](../cmd/fileid_unix.go). The 2026-12 changes (`bundle` → `push`, `push FILE` → `push --file`, `rly pull`, `.rly/activity.log`, in-repo inbox) were built 2026-12-21 and verified on the real Mac ↔ `nosaka` pair on 2026-12-22 (a nosaka push landed in `nosaka/.rly/inbox/`, a pull brought the mockups to the Mac); decided in [brainstorm.md](brainstorm.md).**
 
 ## Context
 
@@ -120,8 +120,7 @@ Both machines keep repos at the same path under `$HOME`
   local project root's path relative to `$HOME`, e.g. `work/src/github.com/nosaka4i/sentient`
   (passed relative, so the remote's own home is used). A local root
   outside `$HOME` with no `root` set is an error naming the key.
-- **`[remote] path`**, where pushes land, defaults to `<root>/.rly/inbox`
-  (was `~/.rly/inbox/<project dir name>`). A project-less
+- **`[remote] path`**, where pushes land, defaults to `<root>/.rly/inbox`. A project-less
   `push --file --remote X` still defaults to `~/.rly/inbox`.
 - Both can be set in `config.local` when layouts differ.
 
@@ -192,15 +191,17 @@ project; nothing is built in:
 ```toml
 [[pull]]
 name  = "mockups"
-path  = ".mockups"     # folder on the remote, relative to [remote] root
-to    = ".mockups"     # local folder, relative to the project root
+path  = ".mocks"     # folder on the remote, relative to [remote] root
+to    = ".mocks"     # local folder, relative to the project root
 types = ["html", "png", "jpg", "jpeg", "gif", "svg", "webp", "pdf", "css", "js"]
 open  = true           # open the folder afterwards (default false)
 ```
 
-The in-repo mockups folder is renamed `.mockups/` (was `.mocks/`). It is
-already ignored by the repo's checked-in `.gitignore`, so the Mac checkout
-ignores it too; rly doesn't touch the repo's `.gitignore`.
+The in-repo mockups folder stays `.mocks/` on both machines (a rename to
+`.mockups/` was considered and dropped 2026-12-21: it would mean renaming
+existing folders, new `.gitignore` lines and a CLAUDE.md change for no
+gain). It is already ignored by the repo's checked-in `.gitignore`, so the
+Mac checkout ignores it too; rly doesn't touch the repo's `.gitignore`.
 
 Validation, before any transfer: `name` unique and non-empty; `path` and
 `to` non-empty; **`types` required and non-empty** (a missing list is an
@@ -222,7 +223,7 @@ rsync -a -z -m -e '<remote.ssh>' \
 - **What changed** is found by listing `<to>` (path, size, mtime) before
   and after rsync, not by parsing rsync output, so it doesn't depend on
   which rsync is installed. Reported as e.g.
-  `mockups: 3 new, 1 updated (410K) ← nosaka:…/.mockups`.
+  `mockups: 3 new, 1 updated (410K) ← nosaka:…/.mocks`.
 - **`open = true`** runs `open <to>` on macOS (`xdg-open` elsewhere,
   skipped if neither exists) after the pull, as the script did.
 - A missing remote folder is reported for that entry and the others still
@@ -230,8 +231,8 @@ rsync -a -z -m -e '<remote.ssh>' \
 
 Checked 2026-12-21: the Mac's `/usr/bin/rsync` is openrsync (protocol 29,
 "rsync 2.6.9 compatible"), and `-a -m --include='*/' --include='*.png'
---exclude='*'` copies only the `.png` locally. Not yet run over ssh
-against the GNU rsync on `nosaka`.
+--exclude='*'` copies only the `.png` locally. Confirmed over ssh against
+the GNU rsync 3.2.8 on `nosaka` on 2026-12-22 with a real `rly pull`.
 
 ### Activity log ([cmd/activity.go](../cmd/activity.go))
 
@@ -242,7 +243,7 @@ not:
 ```
 2026-12-21T23:50:01+08:00 push        ok       20261221-235001-bundle.tar.gz 1.2M → nosaka:…/.rly/inbox
 2026-12-21T23:51:30+08:00 push        nothing  nothing new since 20261221-235001-bundle
-2026-12-21T23:52:10+08:00 pull        ok       mockups: 3 new, 1 updated (410K) ← nosaka:…/.mockups
+2026-12-21T23:52:10+08:00 pull        ok       mockups: 3 new, 1 updated (410K) ← nosaka:…/.mocks
 2026-12-21T23:55:40+08:00 push        failed   ssh: connect timed out (1 bundle pending)
 2026-12-21T23:58:02+08:00 push --file ok       test-output.txt 12K → nosaka:…/.rly/inbox
 ```
@@ -308,7 +309,7 @@ A Mac-wide config (`~/.config/rly/config` with a pull root of
 `~/mockups`) would have kept `mocks <repo>` working from any directory
 with no checkouts. But mockups belong to their project, as its logs do, so
 both live in the project's `.rly/config`, and pulls land in the
-project's own `.mockups/`. The cost is a Mac checkout per project, and
+project's own `.mocks/`. The cost is a Mac checkout per project, and
 running `rly pull` from inside it; from `~` it errors like every project
 command. A `~/.rly/config` would also have quietly become the project for
 every folder under home.
@@ -357,12 +358,11 @@ should be checked in. The bash prototype's original sin was a silent
 to the nearest `.rly/` fixes that, as `.git` discovery does, without a
 global file. Personal bits go in `config.local`.
 
-## Why the inbox moves into the repo
+## Why pushes land in the repo
 
-Pushed bundles used to land in `~/.rly/inbox/<project dir name>`, outside
-the repo. Logs are relative to the repo, and everything else on the agent
-box (mockups, `.rly/`) already lives there, so `<repo>/.rly/inbox/` keeps
-a project's assets in one place and needs no name mapping.
+Logs are relative to the repo, and everything else on the agent box
+(mockups, `.rly/`) already lives there, so `<repo>/.rly/inbox/` keeps a
+project's assets in one place and needs no name mapping.
 
 ## Why a list of log sources, not one log dir
 
@@ -416,18 +416,13 @@ loses nothing.
 
 ## Open questions
 
-- **rsync over ssh**: confirm openrsync (Mac) against GNU rsync
-  (`nosaka`) with the filters, `-z` and `-e '<remote.ssh>'` on the first
-  real pull. If it misbehaves, fall back to `brew install rsync`.
 - **Paths with spaces** in a remote pull path: old-protocol rsync splits
   the remote argument on spaces; quote for the remote shell, or reject
   them.
 - **Extension case**: should `png` also match `.PNG`?
-- **CLI mockups** for `push` and `pull` output (`docs/mocks/cli/`), to
-  build against.
-- **Switch-over**: when `pull` ships, the `mocks` script retires, mockups
-  move from `.mocks/` to `.mockups/` in each repo, and the CLAUDE.md
-  mockup rule changes to match.
+- **Switch-over**: once `rly pull` works against `nosaka`, the `mocks`
+  script retires and the CLAUDE.md mockup rule's mention of it changes to
+  `rly pull`. The `.mocks/` folder name stays.
 
 ## Related, deferred separately
 

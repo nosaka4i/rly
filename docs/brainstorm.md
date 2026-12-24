@@ -183,9 +183,9 @@ the global config. Consequences:
 
 * The Mac needs a checkout (or at least a folder with `.rly/config`) of every project whose
   mockups the user wants. True for nosaka; maybe not for rly or sentient today.
-* Natural landing spot becomes the Mac checkout's own `.mockups/` (gitignored), mirroring Linux,
+* Natural landing spot becomes the Mac checkout's own `.mocks/` (gitignored), mirroring Linux,
   instead of `~/mockups/<repo>/`. Either works; `pull` target is configurable.
-* The repo is then symmetric: `.mockups/` flows Linux → Mac, logs/DB flow Mac → Linux.
+* The repo is then symmetric: `.mocks/` flows Linux → Mac, logs/DB flow Mac → Linux.
 
 Decided (2026-12-21): **pull is project-scoped**, configured in `.rly/config` and run from inside
 the repo. Outside any project (e.g. from `~`) it errors and says to run `rly init`, as every
@@ -193,11 +193,10 @@ project command does today; no global config, no silent fallback.
 
 ## open questions (revised 2026-12-21, after dropping agent-triggered requests)
 
-1. ~~Pull landing spot~~ — decided: the Mac checkout's own `.mockups/` (gitignored, mirrors
+1. ~~Pull landing spot~~ — decided: the Mac checkout's own `.mocks/` (gitignored, mirrors
    Linux), so each project pulled needs a checkout on the Mac. Replaces `~/mockups/<repo>/`.
-   The in-repo folder is renamed **`.mockups/`** (was `.mocks/`) on both sides; switch over
-   when `rly pull` replaces the `mocks` script (which still pulls `.mocks/`), and update the
-   CLAUDE.md mockup rule then.
+   A rename to `.mockups/` was decided, then reversed the same day: **keep `.mocks/` on both
+   sides** (already gitignored, no folder moves, CLAUDE.md rule unchanged).
 2. ~~Where the repo lives on Linux~~ — decided: default to the same path relative to `$HOME` as
    the local checkout (both machines use `$HOME/work/src/github.com/nosaka4i/<repo>`), so no
    config needed; override in `config.local` when layouts differ.
@@ -236,6 +235,86 @@ Decided (2026-12-21): **symmetric verbs: `rly push` (logs/state, Mac → Linux, 
 `rly bundle`) and `rly pull` (mockups, Linux → Mac)**. Today's single-file `rly push FILE`
 becomes **`rly push --file PATH`** (repeatable): the mode is explicit, it skips all gathering, and
 combining it with the bundle flags (`--full`, `--log`, …) is an error.
+
+### .rly layout by asset type (decided 2026-12-24)
+
+First one-off `push --file` from outside a project (`~/tmp` on the Mac) needed `--remote nosaka
+--remote-path ~/.rly/inbox/sentient`, and the unquoted `~` was expanded by the Mac's shell →
+`mkdir: cannot create directory '/Users'`. That led to rethinking where things land.
+
+Decided: drop the single "inbox"; sort what rly moves by type, **namespaced under `.rly/`**, the
+same layout on both machines:
+
+- `<repo>/.rly/bundles/` — push bundles (`bundles`, not `logs`: a bundle holds logs + DB
+  snapshot + HTTP outputs; stays a tarball, no unpacking on arrival).
+- `<repo>/.rly/files/` — `push --file` one-offs.
+- `<repo>/.rly/mocks/` — mockups: agents write them here on the Linux box, `rly pull` copies
+  them here on the Mac. Still configured per `[[pull]]` (`path`/`to`), but this is the default
+  the `init` template shows, so rly owns the convention. Replaces `<repo>/.mocks/`; existing
+  `.mocks/` folders are simply ignored (no migration). The global CLAUDE.md mockup rule changes
+  to `.rly/mocks/` when this ships.
+- All three are ignored by the committed `.rly/.gitignore` (`/bundles/`, `/files/`, `/mocks/`),
+  so nobody edits the repo's own `.gitignore` and no hint is needed.
+- Why under `.rly/`, not top-level `.bundles/`/`.files/`: generic top-level names can clash with
+  a user's own folders; `.rly/` is ours. Rejected too: editing the repo's `.gitignore` (rly
+  doesn't own it; `cargo init`/`dvc add` do this) and self-ignoring folders with a `*`
+  `.gitignore` inside (pytest/mypy/ruff caches, `venv`, `uv`) — unnecessary once `.rly/.gitignore`
+  covers them.
+- **Pull folders are prescriptive** (2026-12-24): a `[[pull]]` entry's `name` *is* the folder,
+  `<root>/.rly/<name>/` on the remote → `.rly/<name>/` locally; `path` and `to` are removed.
+  Several pulls allowed (`mocks`, `docs` for pdf/md/txt, `reports`, …); `types` stays a required
+  whitelist; `open` stays. Reserved names: `bundles`, `files`, `staging` (push/side folders).
+  Init template example: `name = "mocks"`, `types = ["html", "png", "jpg", "jpeg", "gif", "svg",
+  "webp"]`. Kept `[[pull]]` over `[pull.<name>]` tables for consistency with the other lists.
+- **All list keys singular** (2026-12-24): `[[log]]` (was `[[logs]]`), `[[http]]`, `[[snapshot]]`,
+  `[[pull]]` — one block = one entry, like Cargo's `[[bin]]`/`[[test]]`. Folders stay **plural**:
+  `.rly/bundles/`, `.rly/files/`, `.rly/mocks/` (a folder holds many).
+- `--remote-path` always wins over these defaults for one run, in or out of a repo.
+- `~/.rly/files/` on the remote — `push --file` run outside any repo with no remote path given,
+  created on the remote if missing;
+  replaces the old `~/.rly/inbox` default. (Chosen over `~/.files/` to keep `$HOME` tidy; safe
+  because only `.rly/config` marks a project, not a bare `.rly/` folder.)
+
+Also decided (2026-12-24):
+
+- "Repo" here means **any folder with `.rly/config`**, git or not (2026-12-24): rly never looks
+  for `.git`, and a plain folder after `rly init` behaves exactly like a git repo. `.gitignore`
+  lines that init writes are harmless where there's no git.
+- Remote root, decided 2026-12-24: **no more guessing at push time.** `rly init` writes
+  `[remote] root` into `.rly/config.local` (pre-filled with the same path under `$HOME`, printed so
+  the user can edit it); it's required from then on. **`[remote] path` is removed** from the config:
+  bundles always go to `<root>/.rly/bundles/`, files to `<root>/.rly/files/` (fixed, predictable for agents).
+  `--remote-path` stays as a one-run override. Mocks aren't fixed: each `[[pull]]` names its own
+  `path`/`to`. Removes the silent `mkdir -p` in the wrong place.
+- Global config, decided 2026-12-24: **`~/.rly/global.config`**, written by
+  **`rly init --global`** (runs from anywhere, even inside a repo; never touches a repo's
+  `.rly/config`). Not found by the tree walk (that only looks for `.rly/config`). Holds machine-wide
+  settings only (`target`, `ssh`). Outside a repo with no global config and no `--remote`, rly
+  fails with a hint to run `rly init --global`; `--remote` is used for that run only, never
+  saved. **Plain `rly init` run in `~` acts as `--global`** (compare after resolving symlinks)
+  and says so ("in ~: wrote global config ~/.rly/global.config (same as rly init --global)"),
+  so `~/.rly/config` is never created and never makes all of `$HOME` a project. **Base layer
+  inside repos too**, and optional: precedence flag > env > repo `config.local` > repo `config` >
+  `global.config`. It only fills gaps when it exists (it exists only after `rly init` in `~` or
+  `rly init --global`); without it nothing changes. Lets committed repo configs drop the
+  user-specific `target`. No target from any layer → fail with a hint (set `target` in
+  `.rly/config.local`, or `rly init --global`). Lists (`[[logs]]`, `[[http]]`, `[[snapshot]]`,
+  `[[pull]]`) and `root`/`staging_dir` are repo-only, so a stray global entry can't run
+  everywhere. Why: rly should handle the non-repo one-off too, not leave it to plain `scp`, if
+  it's to be the all-in-one tool. Rejected: `~/.config/rly/config` (one more place to look) and
+  `~/.rly/config` (the tree walk would make all of `$HOME` a project).
+
+- `rly config` (2026-12-24) prints the current resolved settings **and each value's origin**
+  (`global.config`, `.rly/config`, `.rly/config.local`, env, flag, default), like
+  `git config --show-origin`; works outside a repo too (global layer + defaults only).
+
+- `--remote-path` with an unquoted `~` (2026-12-24): **no rewrite.** The local shell expands it
+  to the Mac path and the push fails; that's fine. No detection or guessing (rly can't know whether
+  `~` was typed): a failed push with `--remote-path` says the path couldn't be created/doesn't
+  exist on the remote, plus: "use an explicit path on the remote side (`--remote-path` is used
+  as-is there; quote `~` as `'~/…'` so your local shell doesn't expand it)".
+
+No open questions left (2026-12-24).
 
 Dropped with agent-triggered requests: queue/project mapping, polling interval, approval model,
 Mac daemon config, rate limits, audit log, arrival notifications.

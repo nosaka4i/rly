@@ -12,15 +12,16 @@ import (
 func newInitCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "init [DIR]",
-		Short: "Create .rly/ (config, .gitignore, staging) for a project",
-		Long: `Create DIR/.rly/ with a commented config template, a .gitignore for the
-staging dir, inbox, state, activity log and config.local, and the staging
-dir itself.
+		Short: "Create .rly/ (config, config.local, .gitignore, staging) for a project",
+		Long: `Create DIR/.rly/ with a commented config template, a config.local
+holding the project's root on the remote (guessed as the same path under
+home; edit it if it differs there), a .gitignore that keeps everything but
+the config out of git, and the staging dir.
 
 DIR defaults to the root of the enclosing git repo if there is one,
-otherwise the current directory. Git is not required. An existing
-.rly/config is never overwritten; init on an existing project only adds
-lines missing from .rly/.gitignore (e.g. after an rly upgrade).`,
+otherwise the current directory. Git is not required. Existing files are
+never rewritten; init on an existing project only fills gaps (e.g. after an
+rly upgrade). To undo init, delete .rly/.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root := ""
@@ -40,16 +41,48 @@ lines missing from .rly/.gitignore (e.g. after an rly upgrade).`,
 			if err != nil {
 				return err
 			}
-			p, added, err := initProject(root)
+			r, err := initProject(root)
 			if err != nil {
 				return err
 			}
-			if len(added) > 0 {
-				fmt.Fprintf(os.Stderr, "rly: %s exists; added to .rly/.gitignore: %s\n", p.ConfigFile, strings.Join(added, " "))
-				return nil
+			if r.nothing() {
+				return fmt.Errorf("%s exists; nothing to add, edit it directly", r.p.ConfigFile)
 			}
-			fmt.Fprintf(os.Stderr, "rly: created %s\nrly: edit %s, then check it in\n", p.RlyDir, p.ConfigFile)
+			printInit(r)
 			return nil
 		},
+	}
+}
+
+// printInit reports what rly init did, as in docs/mocks/cli/init.md.
+func printInit(r initResult) {
+	out := os.Stderr
+	if r.created {
+		fmt.Fprintf(out, "rly: created %s%c\n", r.p.RlyDir, filepath.Separator)
+		fmt.Fprintln(out, "       config         project settings; edit it, then check it in")
+	} else {
+		fmt.Fprintf(out, "rly: %s exists\n", r.p.ConfigFile)
+	}
+	if r.localCreated {
+		if r.root != "" {
+			fmt.Fprintf(out, "       config.local   remote root = %q (guessed: same\n", r.root)
+			fmt.Fprintln(out, "                      path under home on the remote; edit it if it differs there)")
+		} else {
+			fmt.Fprintln(out, "       config.local   no remote root: this folder isn't under your home;")
+			fmt.Fprintln(out, "                      set [remote] root there to the project's path on the remote")
+		}
+	}
+	if r.created {
+		fmt.Fprintln(out, "       .gitignore     keeps everything in .rly/ but config out of git")
+	}
+	if len(r.gitignoreAdded) > 0 {
+		fmt.Fprintf(out, "rly: added to .rly/.gitignore: %s\n", strings.Join(r.gitignoreAdded, " "))
+	}
+	if r.localLacksRoot {
+		root := r.root
+		if root == "" {
+			root = "~/path/to/project"
+		}
+		fmt.Fprintf(out, "rly: .rly/config.local has no [remote] root; add:\n       [remote]\n       root = %q\n", root)
 	}
 }

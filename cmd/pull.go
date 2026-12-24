@@ -18,10 +18,12 @@ func newPullCmd(opts *options) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pull",
 		Short: "Pull the configured [[pull]] folders from the remote",
-		Long: `Copy each [[pull]] entry's remote folder (relative to [remote] root) into
-its local folder with rsync. Only files whose extension is in the entry's
-types cross. Pulls are append-only: nothing here is ever deleted, even if
-it is gone from the remote. open = true opens the folder afterwards.`,
+		Long: `Copy each [[pull]] entry's folder, <remote root>/.rly/<name>/ on the
+remote, into .rly/<name>/ here with rsync. Only files whose extension is in
+the entry's types cross. Pulls are append-only: nothing here is ever
+deleted, even if it is gone from the remote. A folder that doesn't exist on
+the remote yet is not an error. open = true opens the local folder when
+something new arrived.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return runPull(opts) },
 	}
@@ -57,18 +59,28 @@ func runPull(opts *options) error {
 	}
 	switch {
 	case len(cfg.Pulls) == 0:
-		return fmt.Errorf("nothing to pull: no [[pull]] entries in %s\nadd one, e.g.\n\n  [[pull]]\n  name = \"mockups\"\n  path = \".mockups\"\n  to = \".mockups\"\n  types = [\"html\", \"png\"]", p.ConfigFile)
+		return fmt.Errorf("nothing to pull: no [[pull]] entries in %s\nadd one, e.g.\n\n  [[pull]]\n  name  = \"mocks\"\n  types = [\"html\", \"png\", \"jpg\", \"jpeg\", \"gif\", \"svg\", \"webp\"]", p.ConfigFile)
 	case cfg.Remote.Target == "":
-		return errors.New("no remote target configured (set [remote] target in config, $RLY_REMOTE, or --remote)")
+		return errors.New("no remote target configured (set [remote] target in .rly/config.local or ~/.rly/global.config, $RLY_REMOTE, or --remote)")
 	case cfg.Remote.Root == "":
 		return errNoRemoteRoot(p)
 	}
 	if _, err := exec.LookPath(rsyncCmd); err != nil {
 		return fmt.Errorf("rly pull needs rsync: %w", err)
 	}
+	present, err := remotePullFolders(cfg)
+	if err != nil {
+		return err
+	}
 	failed := 0
 	for _, e := range cfg.Pulls {
-		src := cfg.Remote.Target + ":" + remotePullPath(cfg.Remote.Root, e.Path)
+		if !present[e.Name] {
+			msg := fmt.Sprintf("%s: nothing yet (no %s/%s/ on %s)", e.Name, rlyDirName, e.Name, cfg.Remote.Target)
+			fmt.Fprintln(os.Stderr, "rly: pulled", msg)
+			logActivity(p, "pull", "ok", msg)
+			continue
+		}
+		src := cfg.Remote.Target + ":" + remotePullPath(cfg.Remote.Root, e.Name)
 		r, err := pullEntry(cfg, p, e, src)
 		if err != nil {
 			failed++
@@ -79,7 +91,7 @@ func runPull(opts *options) error {
 		msg := fmt.Sprintf("%s: %s ← %s", e.Name, r, src)
 		fmt.Fprintln(os.Stderr, "rly: pulled", msg)
 		logActivity(p, "pull", "ok", msg)
-		if e.Open {
+		if e.Open && r.added+r.updated > 0 {
 			if err := openFunc(r.dir); err != nil {
 				fmt.Fprintf(os.Stderr, "rly: warning: can't open %s: %v\n", r.dir, err)
 			}
@@ -91,17 +103,43 @@ func runPull(opts *options) error {
 	return nil
 }
 
-// remotePullPath joins root and path for rsync. A leading "~/" is dropped:
-// rsync paths without a leading "/" are relative to the remote home.
-func remotePullPath(root, path string) string {
-	if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "~") {
-		path = strings.TrimRight(root, "/") + "/" + path
+// remotePullFolders checks, over one ssh connection, that the remote root
+// exists and which .rly/<name> pull folders exist under it.
+func remotePullFolders(cfg *Config) (map[string]bool, error) {
+	root := strings.TrimRight(cfg.Remote.Root, "/")
+	var names []string
+	for _, e := range cfg.Pulls {
+		names = append(names, shellQuote(e.Name))
 	}
-	path = strings.TrimPrefix(path, "~/")
-	if path == "~" {
-		path = "."
+	script := fmt.Sprintf("cd %s 2>/dev/null || exit %d; for d in %s; do test -d %s/\"$d\" && echo \"$d\"; done; exit 0",
+		remoteDirExpr(root), exitNoRoot, strings.Join(names, " "), rlyDirName)
+	cmd := sshCommand(cfg, script)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == exitNoRoot {
+			return nil, fmt.Errorf("pull from %s failed: %s doesn't exist there\nset [remote] root in .rly/config.local to the project's path on %s", cfg.Remote.Target, root, cfg.Remote.Target)
+		}
+		return nil, fmt.Errorf("pull from %s failed: %w", cfg.Remote.Target, err)
 	}
-	return strings.TrimRight(path, "/") + "/"
+	present := map[string]bool{}
+	for _, l := range strings.Split(string(out), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			present[l] = true
+		}
+	}
+	return present, nil
+}
+
+// remotePullPath is <root>/.rly/<name>/ for rsync. A leading "~/" is
+// dropped: rsync paths without a leading "/" are relative to the remote home.
+func remotePullPath(root, name string) string {
+	path := strings.TrimRight(root, "/") + "/" + rlyDirName + "/" + name + "/"
+	if root == "~" || strings.HasPrefix(root, "~/") {
+		path = strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/")
+	}
+	return path
 }
 
 type pullResult struct {
@@ -120,7 +158,7 @@ func (r pullResult) String() string {
 // pullEntry rsyncs one entry's whitelisted files into its local folder,
 // append-only, and reports what changed there.
 func pullEntry(cfg *Config, p *Project, e PullEntry, src string) (pullResult, error) {
-	r := pullResult{dir: p.resolvePath(e.To)}
+	r := pullResult{dir: filepath.Join(p.RlyDir, e.Name)}
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		return r, err
 	}

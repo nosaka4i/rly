@@ -37,7 +37,9 @@ unless --yes is given. --full bundles are never limited.
 <timestamp>-<name>, skipping all gathering and the staging dir. It works
 outside any project when the remote is given via --remote or RLY_REMOTE.
 
-Pushes land in <remote root>/.rly/inbox by default.`,
+Bundles land in <remote root>/.rly/bundles/, files in <remote root>/.rly/files/
+(~/.rly/files/ outside any project). The remote root must already exist
+there. --remote-path sends this run somewhere else, used as-is on the remote.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return fmt.Errorf("rly push takes no arguments; to push a file use: rly push --file %s", args[0])
@@ -106,6 +108,13 @@ func runBundle(opts *options) error {
 	if err != nil {
 		return err
 	}
+	pushing := !opts.local && cfg.Remote.Target != ""
+	var dest pushDest
+	if pushing {
+		if dest, err = cfg.pushDest(p, bundlesName); err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(cfg.StagingDir, 0o755); err != nil {
 		return err
 	}
@@ -116,8 +125,8 @@ func runBundle(opts *options) error {
 	}
 
 	var pushErr error
-	if !opts.local && cfg.Remote.Target != "" {
-		pushErr = pushPending(cfg, p, st, statePath)
+	if pushing {
+		pushErr = pushPending(cfg, dest, p, st, statePath)
 	}
 	act := func(outcome, detail string) { logActivity(p, "push", outcome, detail) }
 
@@ -169,16 +178,16 @@ func runBundle(opts *options) error {
 		act("local", fmt.Sprintf("%s %s kept locally (no remote target); %d pending", name, size, len(ns.Pending)))
 		return nil
 	}
-	if err := pushFile(cfg, archive, name); err != nil {
+	if err := pushFile(cfg, dest, archive, name); err != nil {
 		act("failed", fmt.Sprintf("%s %s: %s; %d pending", name, size, firstLine(err), len(ns.Pending)))
-		return fmt.Errorf("%w (bundle kept at %s; pending, will retry next run)", err, archive)
+		return fmt.Errorf("%w\n(bundle kept at %s; pending, will retry next run)", err, archive)
 	}
 	ns.Pending = slices.DeleteFunc(ns.Pending, func(n string) bool { return n == name })
 	if err := ns.save(statePath); err != nil {
 		return fmt.Errorf("save state: %w", err)
 	}
-	fmt.Fprintln(os.Stderr, "rly: pushed to", remoteDisplay(cfg, name))
-	act("ok", fmt.Sprintf("%s %s → %s", name, size, remoteDisplay(cfg, "")))
+	fmt.Fprintln(os.Stderr, "rly: pushed to", remoteDisplay(cfg, dest, name))
+	act("ok", fmt.Sprintf("%s %s → %s", name, size, remoteDisplay(cfg, dest, "")))
 	return nil
 }
 
@@ -190,17 +199,17 @@ func firstLine(err error) string {
 
 // pushPending pushes earlier unpushed bundles oldest first, stopping at the
 // first failure so order is preserved. State is saved after each push.
-func pushPending(cfg *Config, p *Project, st *State, statePath string) error {
+func pushPending(cfg *Config, dest pushDest, p *Project, st *State, statePath string) error {
 	for len(st.Pending) > 0 {
 		name := st.Pending[0]
 		archive := filepath.Join(cfg.StagingDir, name)
 		if _, err := os.Stat(archive); err != nil {
 			fmt.Fprintf(os.Stderr, "rly: warning: pending bundle %s is missing from %s; dropping it\n", name, cfg.StagingDir)
-		} else if err := pushFile(cfg, archive, name); err != nil {
+		} else if err := pushFile(cfg, dest, archive, name); err != nil {
 			return fmt.Errorf("pending bundle %s: %w", name, err)
 		} else {
-			fmt.Fprintln(os.Stderr, "rly: pushed pending", remoteDisplay(cfg, name))
-			logActivity(p, "push", "ok", fmt.Sprintf("%s %s (pending) → %s", name, fileSize(archive), remoteDisplay(cfg, "")))
+			fmt.Fprintln(os.Stderr, "rly: pushed pending", remoteDisplay(cfg, dest, name))
+			logActivity(p, "push", "ok", fmt.Sprintf("%s %s (pending) → %s", name, fileSize(archive), remoteDisplay(cfg, dest, "")))
 		}
 		st.Pending = st.Pending[1:]
 		if err := st.save(statePath); err != nil {
@@ -232,15 +241,19 @@ func runPushFiles(opts *options) error {
 	if err != nil {
 		return err
 	}
+	dest, err := cfg.pushDest(p, filesName)
+	if err != nil {
+		return err
+	}
 	stamp := nowFunc().Format(timestampLayout)
 	for _, local := range opts.files {
 		name := stamp + "-" + filepath.Base(local)
-		if err := pushFile(cfg, local, name); err != nil {
+		if err := pushFile(cfg, dest, local, name); err != nil {
 			logActivity(p, "push --file", "failed", fmt.Sprintf("%s: %s", filepath.Base(local), firstLine(err)))
 			return err
 		}
-		fmt.Fprintln(os.Stderr, "rly: pushed to", remoteDisplay(cfg, name))
-		logActivity(p, "push --file", "ok", fmt.Sprintf("%s %s → %s", filepath.Base(local), fileSize(local), remoteDisplay(cfg, name)))
+		fmt.Fprintln(os.Stderr, "rly: pushed to", remoteDisplay(cfg, dest, name))
+		logActivity(p, "push --file", "ok", fmt.Sprintf("%s %s → %s", filepath.Base(local), fileSize(local), remoteDisplay(cfg, dest, name)))
 	}
 	return nil
 }

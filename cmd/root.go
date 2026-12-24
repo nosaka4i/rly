@@ -37,7 +37,7 @@ type options struct {
 func (opts *options) addRemoteFlags(cmd *cobra.Command) {
 	f := cmd.Flags()
 	f.StringVar(&opts.o.Remote, "remote", "", "ssh destination: alias, host, or user@host (env RLY_REMOTE)")
-	f.StringVar(&opts.o.RemotePath, "remote-path", "", "remote directory (env RLY_REMOTE_PATH)")
+	f.StringVar(&opts.o.RemotePath, "remote-path", "", "push to this remote directory for this run, used as-is there (env RLY_REMOTE_PATH)")
 }
 
 func (opts *options) addBundleFlags(cmd *cobra.Command) {
@@ -97,10 +97,12 @@ existing ssh access. Both directions are started from the local side:
   rly pull   whitelisted files (e.g. mockups) from remote folders, here
 
 Each project directory (a git repo or any other folder) keeps its own
-.rly/ directory: .rly/config (checked in),
-.rly/config.local (personal overrides, gitignored), .rly/staging/
-(bundles) and .rly/activity.log (what rly did). rly finds it by walking up
-from the current directory, like git finds .git; create it with "rly init".
+.rly/ directory, laid out the same on both machines: config (checked in),
+config.local (personal settings incl. the remote root, gitignored),
+bundles/ and files/ (what push delivers), one folder per [[pull]] (e.g.
+mocks/), staging/ (bundles being built) and activity.log (what rly did).
+rly finds it by walking up from the current directory, like git finds
+.git; create it with "rly init".
 
 Precedence: flag > env var > .rly/config.local > .rly/config.`,
 		Version:       version,

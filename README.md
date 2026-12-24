@@ -124,8 +124,8 @@ output = "app.db"
 # Pull the agent's mockups into this checkout (rly pull).
 [[pull]]
 name = "mockups"
-path = ".mockups"            # remote folder, relative to [remote] root
-to = ".mockups"              # local folder, relative to the project root
+path = ".mocks"            # remote folder, relative to [remote] root
+to = ".mocks"              # local folder, relative to the project root
 types = ["html", "png", "jpg", "svg", "pdf", "css", "js"]  # required whitelist
 open = true                  # open the folder afterwards
 ```
@@ -171,7 +171,7 @@ rsync -a -z -m --include='*/' --include='*.html' … --exclude='*' \
   stray script in the remote folder never reaches you. Folders with nothing
   whitelisted aren't created.
 - **Append-only**: no `--delete`; a file removed on the remote stays here.
-- **Report**: `mockups: 3 new, 1 updated (410K) ← devbox:…/.mockups/`, in
+- **Report**: `mockups: 3 new, 1 updated (410K) ← devbox:…/.mocks/`, in
   the terminal and in `.rly/activity.log`.
 - `open = true` opens the folder afterwards (`open` on macOS, `xdg-open`
   elsewhere).
@@ -188,7 +188,7 @@ to `.rly/activity.log`:
 ```
 2026-12-21T23:50:01+08:00 push        ok       20261221-235001-bundle.tar.gz 1.2M → devbox:…/.rly/inbox/
 2026-12-21T23:51:30+08:00 push        nothing  nothing new since 20261221-235001-bundle
-2026-12-21T23:52:10+08:00 pull        ok       mockups: 3 new, 1 updated (410K) ← devbox:…/.mockups/
+2026-12-21T23:52:10+08:00 pull        ok       mockups: 3 new, 1 updated (410K) ← devbox:…/.mocks/
 ```
 
 ## Incremental bundles
