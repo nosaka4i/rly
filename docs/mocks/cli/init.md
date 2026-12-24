@@ -68,17 +68,22 @@ rly: /Users/me/.rly/global.config exists; edit it directly
 `~/.rly/global.config` template:
 
 ```toml
-# rly global configuration: machine-wide defaults for every project on this machine.
-# A project's .rly/config or .rly/config.local overrides anything set here;
-# env vars (RLY_*) and flags override both per run.
-# Only these keys are allowed here; logs, snapshots, pulls and root are per project.
-
-[remote]
-# ssh destination: an alias from ~/.ssh/config, host, or user@host.
-# target = "nosaka"
-# ssh command, e.g. "ssh -p 2222". Default: ssh
-# ssh = "ssh"
+# rly global configuration: machine-wide defaults for every project on this
+# machine. A project's .rly/config or .rly/config.local overrides anything
+# set here; env vars (RLY_*) and flags override both per run. It is also
+# what push --file uses outside any project (landing in ~/.rly/files/ there).
+# Only these keys are allowed here; logs, snapshots, pulls and root are per
+# project.
 
 # Ask before bundles larger than this. Default: 50M
 # max_bundle_bytes = "50M"
+
+[remote]
+# ssh destination: an alias from ~/.ssh/config, host, or user@host.
+# target = "myserver"
+# ssh command, e.g. "ssh -p 2222". Default: ssh
+# ssh = "ssh"
 ```
+
+`max_bundle_bytes` comes before `[remote]`: in TOML, anything after a table header belongs
+to that table.

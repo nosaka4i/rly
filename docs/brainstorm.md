@@ -236,7 +236,7 @@ Decided (2026-12-21): **symmetric verbs: `rly push` (logs/state, Mac → Linux, 
 becomes **`rly push --file PATH`** (repeatable): the mode is explicit, it skips all gathering, and
 combining it with the bundle flags (`--full`, `--log`, …) is an error.
 
-### .rly layout by asset type (decided 2026-12-24)
+### .rly layout by asset type (decided 2026-12-24; built in v0.2.0, see design.md)
 
 First one-off `push --file` from outside a project (`~/tmp` on the Mac) needed `--remote nosaka
 --remote-path ~/.rly/inbox/sentient`, and the unquoted `~` was expanded by the Mac's shell →
