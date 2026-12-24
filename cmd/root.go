@@ -72,13 +72,16 @@ func (opts *options) resolveForFiles() (*Config, *Project, error) {
 	if err == nil || !errors.Is(err, errNoProject) {
 		return cfg, p, err
 	}
-	cfg = &Config{}
+	cfg, gerr := loadGlobalConfig()
+	if gerr != nil {
+		return nil, nil, gerr
+	}
 	if err := cfg.applyOverrides(opts.o); err != nil {
 		return nil, nil, err
 	}
 	cfg.applyDefaults(nil)
 	if cfg.Remote.Target == "" {
-		return nil, nil, fmt.Errorf("%w\n(or pass --remote / set RLY_REMOTE to push files without a project)", err)
+		return nil, nil, fmt.Errorf("no remote: not in an rly project and no target in %s\npass --remote <ssh target>, or run `rly init --global` and set target there", globalConfigFile())
 	}
 	return cfg, nil, nil
 }
@@ -104,7 +107,12 @@ mocks/), staging/ (bundles being built) and activity.log (what rly did).
 rly finds it by walking up from the current directory, like git finds
 .git; create it with "rly init".
 
-Precedence: flag > env var > .rly/config.local > .rly/config.`,
+Machine-wide defaults (the remote target, ssh command, size guard) can go
+in ~/.rly/global.config, made by "rly init --global"; it is also what a
+push --file outside any project uses.
+
+Precedence: flag > env var > .rly/config.local > .rly/config >
+~/.rly/global.config.`,
 		Version:       version,
 		SilenceErrors: true,
 		SilenceUsage:  true,

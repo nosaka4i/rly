@@ -76,10 +76,13 @@ func TestRemoteDirExpr(t *testing.T) {
 
 var rlyEnv = []string{"RLY_CONFIG", "RLY_STAGING", "RLY_REMOTE", "RLY_REMOTE_PATH", "RLY_LOGS", "RLY_MAX_BUNDLE_BYTES"}
 
+// clearEnv unsets rly's env vars and points HOME at an empty dir, so no
+// real ~/.rly/global.config leaks into a test.
 func clearEnv(t *testing.T) {
 	for _, k := range rlyEnv {
 		t.Setenv(k, "")
 	}
+	t.Setenv("HOME", t.TempDir())
 }
 
 // newProject creates root/.rly with the given config and config.local.
@@ -559,6 +562,78 @@ func TestPushWithoutProject(t *testing.T) {
 	}
 	if got, _ := filepath.Glob(filepath.Join(remoteHome, ".rly", "files", "*-out.txt")); len(got) != 1 {
 		t.Fatalf("expected file in ~/.rly/files, got %v", got)
+	}
+}
+
+func TestGlobalConfig(t *testing.T) {
+	clearEnv(t)
+	home := os.Getenv("HOME")
+	global := filepath.Join(home, ".rly", "global.config")
+
+	// init --global writes the template once, from anywhere; a plain init
+	// whose directory is home does the same, and never makes ~/.rly/config.
+	if err := run([]string{"init", "--global"}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(global); string(b) != globalTemplate {
+		t.Fatalf("global.config = %q", b)
+	}
+	if err := run([]string{"init", "--global"}); err == nil || !strings.Contains(err.Error(), "exists") {
+		t.Errorf("second init --global: %v", err)
+	}
+	os.Remove(global)
+	t.Chdir(home)
+	if err := run([]string{"init"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(global); err != nil {
+		t.Error("init in ~ should write the global config")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".rly", "config")); err == nil {
+		t.Error("init in ~ must not make ~/.rly/config")
+	}
+	// The template's examples, uncommented, are all allowed keys.
+	os.WriteFile(global, []byte(strings.NewReplacer("# max_bundle_bytes", "max_bundle_bytes", "# target", "target", "# ssh =", "ssh =").Replace(globalTemplate)), 0o644)
+	if _, err := readGlobal(); err != nil {
+		t.Errorf("global template examples: %v", err)
+	}
+
+	// It is the bottom layer: fills gaps, loses to the project's files.
+	os.WriteFile(global, []byte("max_bundle_bytes = \"1M\"\n[remote]\ntarget = \"globalbox\"\nssh = \"ssh -p 2\"\n"), 0o644)
+	p := newProject(t, "max_bundle_bytes = \"2M\"\n", "")
+	cfg, err := loadConfig(p)
+	if err != nil || cfg.Remote.Target != "globalbox" || cfg.Remote.SSH != "ssh -p 2" || cfg.MaxBundleBytes != 2<<20 {
+		t.Fatalf("global as base layer: %+v %v", cfg, err)
+	}
+	os.WriteFile(p.localConfigFile(), []byte("[remote]\ntarget = \"localbox\"\n"), 0o644)
+	if cfg, _ := loadConfig(p); cfg.Remote.Target != "localbox" || cfg.Remote.SSH != "ssh -p 2" {
+		t.Errorf("config.local should win, keeping global ssh: %+v", cfg.Remote)
+	}
+
+	// Per-project keys are refused in the global file.
+	for _, bad := range []string{"[remote]\nroot = \"~/x\"\n", "[[pull]]\nname = \"m\"\ntypes = [\"png\"]\n", "staging_dir = \"x\"\n"} {
+		os.WriteFile(global, []byte(bad), 0o644)
+		if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), "not allowed here") {
+			t.Errorf("global %q: %v", bad, err)
+		}
+	}
+
+	// Outside any project, push --file takes its target from the global
+	// config and lands in ~/.rly/files on the remote.
+	remoteHome := t.TempDir()
+	os.WriteFile(global, []byte(fmt.Sprintf("[remote]\ntarget = \"box\"\nssh = %q\n", fakeSSH(t, remoteHome))), 0o644)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFile(t, filepath.Join(dir, "x.txt"), "x")
+	if err := run([]string{"push", "--file", "x.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := filepath.Glob(filepath.Join(remoteHome, ".rly", "files", "*-x.txt")); len(got) != 1 {
+		t.Errorf("project-less push via global config: %v", got)
+	}
+	os.Remove(global)
+	if err := run([]string{"push", "--file", "x.txt"}); err == nil || !strings.Contains(err.Error(), "rly init --global") {
+		t.Errorf("no global config: want init --global hint, got %v", err)
 	}
 }
 

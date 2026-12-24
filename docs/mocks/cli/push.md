@@ -39,8 +39,8 @@ Outside any project: `target` from `~/.rly/global.config` (or `--remote`), lands
 rly: pushed to nosaka:~/.rly/files/20261224-114825-6014d63a.jsonl
 
 ~/tmp % rly push --file 6014d63a.jsonl
-rly: no remote: not in an rly project and no ~/.rly/global.config
-pass --remote <ssh target>, or run rly init --global and set target there
+rly: no remote: not in an rly project and no target in /Users/me/.rly/global.config
+pass --remote <ssh target>, or run `rly init --global` and set target there
 ```
 
 Remote path that can't be created (e.g. the local shell expanded an unquoted `~`):

@@ -17,7 +17,10 @@ const (
 	rlyDirName      = ".rly"
 	configName      = "config"
 	localConfigName = "config.local"
-	stagingName     = "staging"
+	// globalConfigName lives in ~/.rly/; not "config", so the walk up to
+	// the nearest .rly/config never mistakes $HOME for a project.
+	globalConfigName = "global.config"
+	stagingName      = "staging"
 	// Size guard for one bundle's uncompressed data (~5MB gzipped at ~10:1).
 	defaultMaxBundleBytes = 50 << 20
 	// rly's folders inside .rly/, the same on both machines: pushes land in
@@ -224,34 +227,95 @@ func findProject(flagValue string) (*Project, error) {
 	return nil, fmt.Errorf("%w: no %s/%s in %s or any parent directory\nrun `rly init` in your project directory first", errNoProject, rlyDirName, configName, cwd)
 }
 
-// loadConfig reads .rly/config and overlays .rly/config.local if present:
-// tables merge key by key, any other value (including arrays) replaces.
+// globalConfigFile is ~/.rly/global.config, written by rly init --global.
+func globalConfigFile() string {
+	return filepath.Join(homeDir(), rlyDirName, globalConfigName)
+}
+
+// GlobalConfig is the shape of ~/.rly/global.config: machine-wide defaults
+// only. Everything about one project (root, logs, snapshots, pulls,
+// staging) belongs in that project's config.
+type GlobalConfig struct {
+	MaxBundleBytes ByteSize `toml:"max_bundle_bytes"`
+	Remote         struct {
+		Target string `toml:"target"`
+		SSH    string `toml:"ssh"`
+	} `toml:"remote"`
+}
+
+// readGlobal reads ~/.rly/global.config as a raw map; a missing file is an
+// empty layer. Keys beyond GlobalConfig's are refused.
+func readGlobal() (map[string]any, error) {
+	file := globalConfigFile()
+	m := map[string]any{}
+	if _, err := toml.DecodeFile(file, &m); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return map[string]any{}, nil
+		}
+		return nil, fmt.Errorf("parse %s: %w", file, err)
+	}
+	var typed GlobalConfig
+	md, err := toml.DecodeFile(file, &typed)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", file, err)
+	}
+	if u := md.Undecoded(); len(u) > 0 {
+		keys := make([]string, len(u))
+		for i, k := range u {
+			keys[i] = k.String()
+		}
+		return nil, fmt.Errorf("%s: %s not allowed here; the global config only holds [remote] target, ssh and max_bundle_bytes (the rest is per project)", file, strings.Join(keys, ", "))
+	}
+	return m, nil
+}
+
+// loadConfig layers ~/.rly/global.config, .rly/config and .rly/config.local,
+// later files winning: tables merge key by key, any other value (including
+// arrays) replaces.
 func loadConfig(p *Project) (*Config, error) {
-	merged, err := readLayer(p.ConfigFile)
+	merged, err := readGlobal()
+	if err != nil {
+		return nil, err
+	}
+	shared, err := readLayer(p.ConfigFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("config file %s not found\nrun `rly init` first", p.ConfigFile)
 	}
 	if err != nil {
 		return nil, err
 	}
+	mergeMaps(merged, shared)
 	local, err := readLayer(p.localConfigFile())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	mergeMaps(merged, local)
+	return decodeMerged(merged, p.ConfigFile)
+}
 
+// loadGlobalConfig is the config outside any project: the global layer only.
+func loadGlobalConfig() (*Config, error) {
+	m, err := readGlobal()
+	if err != nil {
+		return nil, err
+	}
+	return decodeMerged(m, globalConfigFile())
+}
+
+// decodeMerged turns merged layers into a validated Config.
+func decodeMerged(merged map[string]any, file string) (*Config, error) {
 	var buf strings.Builder
 	if err := toml.NewEncoder(&buf).Encode(merged); err != nil {
 		return nil, err
 	}
 	cfg := &Config{}
 	if _, err := toml.Decode(buf.String(), cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", p.ConfigFile, err)
+		return nil, fmt.Errorf("parse %s: %w", file, err)
 	}
-	if err := validateLogs(cfg.Logs, p.ConfigFile); err != nil {
+	if err := validateLogs(cfg.Logs, file); err != nil {
 		return nil, err
 	}
-	if err := validatePulls(cfg.Pulls, p.ConfigFile); err != nil {
+	if err := validatePulls(cfg.Pulls, file); err != nil {
 		return nil, err
 	}
 	return cfg, nil
@@ -525,6 +589,47 @@ const configTemplate = `# rly project configuration — check this file in.
 # name = "docs"
 # types = ["pdf", "md", "txt"]
 `
+
+const globalTemplate = `# rly global configuration: machine-wide defaults for every project on this
+# machine. A project's .rly/config or .rly/config.local overrides anything
+# set here; env vars (RLY_*) and flags override both per run. It is also
+# what push --file uses outside any project (landing in ~/.rly/files/ there).
+# Only these keys are allowed here; logs, snapshots, pulls and root are per
+# project.
+
+# Ask before bundles larger than this. Default: 50M
+# max_bundle_bytes = "50M"
+
+[remote]
+# ssh destination: an alias from ~/.ssh/config, host, or user@host.
+# target = "myserver"
+# ssh command, e.g. "ssh -p 2222". Default: ssh
+# ssh = "ssh"
+`
+
+// initGlobal writes ~/.rly/global.config from the template; an existing
+// one is never touched.
+func initGlobal() (string, error) {
+	file := globalConfigFile()
+	if _, err := os.Stat(file); err == nil {
+		return file, fmt.Errorf("%s exists; edit it directly", file)
+	}
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return file, err
+	}
+	return file, os.WriteFile(file, []byte(globalTemplate), 0o644)
+}
+
+// isHome reports whether dir is $HOME, symlinks resolved.
+func isHome(dir string) bool {
+	home := homeDir()
+	if dir == home {
+		return true
+	}
+	a, err1 := filepath.EvalSymlinks(dir)
+	b, err2 := filepath.EvalSymlinks(home)
+	return err1 == nil && err2 == nil && a == b
+}
 
 // localTemplate is config.local as rly init writes it; %s is the root line.
 const localTemplate = `# Personal / machine-specific rly settings (gitignored). Same keys as
