@@ -637,6 +637,89 @@ func TestGlobalConfig(t *testing.T) {
 	}
 }
 
+func TestConfigOutput(t *testing.T) {
+	clearEnv(t)
+	home := os.Getenv("HOME")
+	writeFile(t, filepath.Join(home, ".rly", "global.config"), "[remote]\ntarget = \"nosaka\"\n")
+	p := newProject(t, `
+[[log]]
+path = "logs/*.log"
+skip = ["noisy"]
+
+[[pull]]
+name = "mocks"
+types = ["html", "png"]
+open = true
+`, "[remote]\nroot = \"~/work/proj\"\n")
+	t.Chdir(p.Root)
+	t.Setenv("RLY_MAX_BUNDLE_BYTES", "200M")
+
+	show := func(args ...string) string {
+		t.Helper()
+		var buf strings.Builder
+		opts := &options{}
+		cmd := newConfigCmd(opts)
+		if err := cmd.ParseFlags(args); err != nil {
+			t.Fatal(err)
+		}
+		if err := runConfig(opts, &buf); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	out := show("--staging", "/tmp/st")
+	lineWith := func(prefix string) string {
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, prefix) {
+				return l
+			}
+		}
+		return ""
+	}
+	for prefix, origin := range map[string]string{
+		`target = "nosaka"`:         "# ~/.rly/global.config",
+		`root = "~/work/proj"`:      "# .rly/config.local",
+		`ssh = "ssh"`:               "# default",
+		`max_bundle_bytes = "200M"`: "# env RLY_MAX_BUNDLE_BYTES",
+		`staging_dir = "/tmp/st"`:   "# flag --staging",
+		"[[log]]":                   "# .rly/config",
+		"[[pull]]":                  "# .rly/config",
+	} {
+		if l := lineWith(prefix); !strings.HasSuffix(l, origin) {
+			t.Errorf("%s: line %q, want origin %q\n%s", prefix, l, origin, out)
+		}
+	}
+	for _, want := range []string{
+		"#   bundles  ~/work/proj/.rly/bundles/",
+		"#   files    ~/work/proj/.rly/files/",
+		"#   mocks    .rly/mocks/  <- nosaka:~/work/proj/.rly/mocks/",
+		`path = "logs/*.log"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
+	}
+	// The output is valid TOML with known keys only.
+	md, err := toml.Decode(out, &Config{})
+	if err != nil || len(md.Undecoded()) > 0 {
+		t.Errorf("not valid config TOML: %v %v\n%s", err, md.Undecoded(), out)
+	}
+
+	// Outside any project: global layer and defaults, push --file's landing.
+	t.Chdir(t.TempDir())
+	out = show()
+	for _, want := range []string{"# no project here", `target = "nosaka"`, "#   files    ~/.rly/files/"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("outside a project, missing %q:\n%s", want, out)
+		}
+	}
+	os.Remove(filepath.Join(home, ".rly", "global.config"))
+	out = show()
+	if !strings.Contains(out, "# no global config") || !strings.Contains(out, "# target not set") {
+		t.Errorf("nothing configured:\n%s", out)
+	}
+}
+
 // incrementalEnv is a project with one log, one HTTP target and one
 // snapshot, pushing through a fake ssh, with a clock that ticks per call.
 type incrementalEnv struct {
