@@ -45,19 +45,20 @@ go install github.com/nosaka4i/rly@latest
 ## Quick start
 
 ```sh
-rly init --global        # once per machine: ~/.rly/global.config
-$EDITOR ~/.rly/global.config   # target = "devbox" (your ssh alias)
-
 cd ~/proj                # any project directory; git not required
 rly init                 # creates .rly/ (at the git root if inside a repo),
                          # guessing the project's root on the remote
-$EDITOR .rly/config      # log sources, snapshots, pulls; check it in
+$EDITOR .rly/config      # remote target, log sources, snapshots, pulls; check it in
 ./server 2>&1 | tee -a logs/server.log     # however your processes run
 rly push                 # bundle what's new + push
 rly push --file ./test-output.txt   # push one file, timestamp-prefixed
 rly pull                 # pull the configured folders (e.g. mockups)
 rly config               # what's set, and where each value came from
 ```
+
+Optional: `rly init --global` creates `~/.rly/global.config` for defaults
+shared by every project on this machine (e.g. the target), which is also
+what `rly push --file` uses outside any project.
 
 ## Commands
 
@@ -108,6 +109,10 @@ replace. Unknown keys are an error, naming the file and key.
 # staging_dir = ".rly/staging"   # default
 # max_bundle_bytes = "50M"       # default; ask before bigger bundles
 
+[remote]
+target = "devbox"            # ssh alias, host, or user@host
+# ssh = "ssh -p 2222"
+
 # Log sources: any number, wherever the logs live. No default.
 [[log]]
 path = "logs/*.log"          # glob, relative to the project root
@@ -141,17 +146,20 @@ open = true                  # open the folder when something new arrives
 root = "~/work/src/github.com/me/proj"   # the project's root on the remote
 ```
 
+A machine that needs a different value (another ssh alias, or no target
+so pushes only bundle locally) overrides it in its gitignored
+`config.local`.
+
+Optional, for defaults shared by every project on a machine:
+
 ```toml
 # ~/.rly/global.config (rly init --global)
 [remote]
-target = "devbox"            # ssh alias, host, or user@host
-# ssh = "ssh -p 2222"
-# max_bundle_bytes = "50M"   # top-level, before [remote]
+target = "devbox"
 ```
 
 The global config may only hold `[remote] target`, `ssh` and
-`max_bundle_bytes`; everything else is per project. It's optional: without
-it, set `target` in the project's `config.local` (or pass `--remote`).
+`max_bundle_bytes`; everything else is per project.
 
 | Setting | Env var | Flag |
 |---|---|---|

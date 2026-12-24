@@ -540,9 +540,9 @@ const configTemplate = `# rly project configuration — check this file in.
 # max_bundle_bytes = "50M"
 
 [remote]
-# ssh destination: an alias from ~/.ssh/config, host, or user@host. Personal,
-# so better in config.local or ~/.rly/global.config (rly init --global).
-# Leave unset to only bundle locally.
+# ssh destination: an alias from ~/.ssh/config, host, or user@host. Leave
+# unset to only bundle locally. A machine that reaches it differently (or
+# shouldn't push at all: target = "") overrides it in config.local.
 # target = "myserver"
 # ssh = "ssh -p 2222"
 # The project's root on the remote lives in config.local (root = "~/..."),
