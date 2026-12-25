@@ -106,7 +106,7 @@ mocks/), staging/ (bundles being built) and activity.log (what rly did).
 rly finds it by walking up from the current directory, like git finds
 .git; create it with "rly init".
 
-Machine-wide defaults (the remote target, ssh command, size guard) can go
+Machine-wide defaults (the remote target and size guard) can go
 in ~/.rly/global.config, made by "rly init --global"; it is also what a
 push --file outside any project uses.
 

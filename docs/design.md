@@ -1,6 +1,6 @@
 # Relaying dev logs, state and mockups between machines
 
-**Status: built — see [main.go](../main.go) and [cmd/](../cmd): one file per subcommand ([root.go](../cmd/root.go), [push.go](../cmd/push.go), [pull.go](../cmd/pull.go), [init.go](../cmd/init.go), [config.go](../cmd/config.go), [version.go](../cmd/version.go)) plus [bundle.go](../cmd/bundle.go), [state.go](../cmd/state.go), [project.go](../cmd/project.go), [ssh.go](../cmd/ssh.go), [activity.go](../cmd/activity.go), [size.go](../cmd/size.go), [fileid_unix.go](../cmd/fileid_unix.go). v0.2.0 (2026-12-24): one layout under `.rly/` on both machines, the remote root written by `rly init`, `~/.rly/global.config`, `rly config` with origins; v0.2.1: staging is always `.rly/staging` (no `staging_dir`); decided in [brainstorm.md](brainstorm.md). CLI mockups: [docs/mocks/cli/](mocks/cli/).**
+**Status: built — see [main.go](../main.go) and [cmd/](../cmd): one file per subcommand ([root.go](../cmd/root.go), [push.go](../cmd/push.go), [pull.go](../cmd/pull.go), [init.go](../cmd/init.go), [config.go](../cmd/config.go), [version.go](../cmd/version.go)) plus [bundle.go](../cmd/bundle.go), [state.go](../cmd/state.go), [project.go](../cmd/project.go), [ssh.go](../cmd/ssh.go), [activity.go](../cmd/activity.go), [size.go](../cmd/size.go), [fileid_unix.go](../cmd/fileid_unix.go). v0.2.0 (2026-12-24): one layout under `.rly/` on both machines, the remote root written by `rly init`, `~/.rly/global.config`, `rly config` with origins; v0.2.1: staging is always `.rly/staging` (no `staging_dir`); v0.2.2: no `[remote] ssh` key; decided in [brainstorm.md](brainstorm.md). CLI mockups: [docs/mocks/cli/](mocks/cli/).**
 
 ## Context
 
@@ -49,7 +49,7 @@ reach it.
 | `rly init [DIR]` | create `.rly/` at DIR, else the git root, else cwd; in `~`, same as `--global` |
 | `rly init --global` | create `~/.rly/global.config` (machine-wide defaults), from anywhere |
 | `rly config` | print the resolved config with each value's origin |
-| `rly version` | `0.2.1` |
+| `rly version` | `0.2.2` |
 
 `completion` exists but is hidden from help. `--file` combined with any
 bundle flag (`--full`, `--local`, `--log`, `--max-bundle-bytes`, `--yes`)
@@ -65,7 +65,7 @@ the same thing on both sides:
 
 ```
 .rly/config        TOML, checked in: what to collect and pull
-.rly/config.local  personal settings: [remote] root (written by init), target, ssh
+.rly/config.local  personal settings: [remote] root (written by init), target
 .rly/bundles/      push bundles land here                    (Linux)
 .rly/files/        push --file files land here               (Linux)
 .rly/<name>/       one folder per [[pull]], e.g. mocks/, docs/ (both: written
@@ -106,7 +106,6 @@ which catches typos and keys that moved.
 | Key | Where | Default |
 |---|---|---|
 | `[remote] target` | any layer | none: push only bundles locally, pull errors |
-| `[remote] ssh` | any layer | `ssh` |
 | `[remote] root` | project only (config.local) | none: written by `rly init` |
 | `max_bundle_bytes` | any layer | `50M` (`ByteSize`, [cmd/size.go](../cmd/size.go)) |
 | `[[log]] path/name/skip` | project only | none |
@@ -119,7 +118,7 @@ folders are plural. Relative paths in config resolve from the project
 root; paths given as flags or env resolve from cwd, as typed.
 
 **`~/.rly/global.config`** holds only machine-wide settings (`target`,
-`ssh`, `max_bundle_bytes`); anything else there is refused, so a stray
+`max_bundle_bytes`); anything else there is refused, so a stray
 `[[pull]]` can't run in every project. It is optional, and exists only
 after `rly init --global` or `rly init` in `~`; without it nothing
 changes. It lets committed project configs leave out the user-specific
@@ -221,8 +220,9 @@ There is one `ssh <target> '<script>'` per file, with the file on stdin:
 - The remote needs only a POSIX shell. A leading `~` is expanded remotely
   as `"$HOME"`, and everything else is single-quoted. Authentication is the
   user's own ssh setup (config aliases, keys, agent, ProxyJump); rly
-  handles no credentials. `remote.ssh` swaps the command, e.g.
-  `ssh -p 2222` (tests use it to point at a fake ssh).
+  handles no credentials and has no ssh setting: ports and keys go in
+  `~/.ssh/config`. The test-only `RLY_SSH` env var swaps the command for
+  a fake ssh.
 
 ### Pull ([cmd/pull.go](../cmd/pull.go))
 
@@ -253,7 +253,7 @@ folder that doesn't exist yet reports "nothing yet" and isn't a failure.
 Then, for each existing folder in order:
 
 ```
-rsync -a -z -m -e '<remote.ssh>' \
+rsync -a -z -m -e ssh \
   --include='*/' --include='*.html' … --exclude='*' \
   '<target>:<root>/.rly/<name>/' '<project>/.rly/<name>/'
 ```
@@ -307,8 +307,10 @@ Deferred).
 
 ### Testing ([cmd/rly_test.go](../cmd/rly_test.go))
 
-- **Remote:** a fake `ssh` script that runs the remote command locally with
-  `HOME` set to a temp dir, so the remote side is a real directory.
+- **Remote:** a fake `ssh` script, named by the test-only `RLY_SSH` env var
+  (there is no ssh config key; options belong in `~/.ssh/config`), runs the
+  remote command locally with `HOME` set to a temp dir, so the remote side
+  is a real directory.
 - **HOME:** every test points `HOME` at an empty temp dir, so a real
   `~/.rly/global.config` never leaks in.
 - **HTTP:** `httptest` servers.

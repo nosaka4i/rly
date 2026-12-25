@@ -85,7 +85,7 @@ Each project directory — a git repo or any other folder — has its own
 ```
 .rly/
   config         # what to collect and pull — TOML, checked in
-  config.local   # personal settings: [remote] root, target, ssh — gitignored
+  config.local   # personal settings: [remote] root, target — gitignored
   bundles/       # remote side: pushed bundles land here
   files/         # remote side: push --file files land here
   mocks/         # one folder per [[pull]], e.g. mocks/, docs/
@@ -110,7 +110,6 @@ replace. Unknown keys are an error, naming the file and key.
 
 [remote]
 target = "devbox"            # ssh alias, host, or user@host
-# ssh = "ssh -p 2222"
 
 # Log sources: any number, wherever the logs live. No default.
 [[log]]
@@ -157,7 +156,7 @@ Optional, for defaults shared by every project on a machine:
 target = "devbox"
 ```
 
-The global config may only hold `[remote] target`, `ssh` and
+The global config may only hold `[remote] target` and
 `max_bundle_bytes`; everything else is per project.
 
 | Setting | Env var | Flag |
@@ -273,8 +272,8 @@ ssh <target> 'test -d <root> && mkdir -p <root>/.rly/bundles && cat > <tmp> && m
 
 So authentication is whatever `ssh` already does for that target:
 `~/.ssh/config` aliases, `IdentityFile`, `ssh-agent` / the macOS Keychain,
-`ProxyJump`, and so on. To use a different command, set
-`[remote] ssh = "ssh -p 2222"`.
+`ProxyJump`, and so on. Ports, keys and other ssh options go in
+`~/.ssh/config` under the target's alias; rly has no ssh setting.
 
 **Recommended: key-based auth**, so pushes never prompt:
 

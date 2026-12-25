@@ -74,7 +74,7 @@ func TestRemoteDirExpr(t *testing.T) {
 	}
 }
 
-var rlyEnv = []string{"RLY_CONFIG", "RLY_REMOTE", "RLY_REMOTE_PATH", "RLY_LOGS", "RLY_MAX_BUNDLE_BYTES"}
+var rlyEnv = []string{"RLY_CONFIG", "RLY_REMOTE", "RLY_REMOTE_PATH", "RLY_LOGS", "RLY_MAX_BUNDLE_BYTES", "RLY_SSH"}
 
 // clearEnv unsets rly's env vars and points HOME at an empty dir, so no
 // real ~/.rly/global.config leaks into a test.
@@ -346,7 +346,7 @@ func TestInit(t *testing.T) {
 	}
 
 	// An existing config.local is never edited, only reported if it has no root.
-	os.WriteFile(filepath.Join(root, ".rly", "config.local"), []byte("[remote]\nssh = \"ssh\"\n"), 0o644)
+	os.WriteFile(filepath.Join(root, ".rly", "config.local"), []byte("[remote]\ntarget = \"x\"\n"), 0o644)
 	r, err := initProject(root)
 	if err != nil || !r.localLacksRoot || r.root != "~/work/proj" || r.nothing() {
 		t.Errorf("config.local without root: %+v %v", r, err)
@@ -403,7 +403,8 @@ output = "app.db"
 [[snapshot]]
 command = "exit 3"
 output = "fails.db"
-`, srv.URL, srv.URL), fmt.Sprintf("[remote]\nssh = %q\n", fakeSSH(t, remoteHome)))
+`, srv.URL, srv.URL), "")
+	t.Setenv("RLY_SSH", fakeSSH(t, remoteHome))
 	root := p.Root
 	staging := filepath.Join(p.RlyDir, "staging")
 	logs := filepath.Join(root, "logs")
@@ -551,10 +552,7 @@ func TestPushWithoutProject(t *testing.T) {
 	if err := run([]string{"push", "--file", src}); err == nil || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("want hint about --remote, got %v", err)
 	}
-	// No project means no config to name the fake ssh, so put it on PATH.
-	bin := t.TempDir()
-	os.Symlink(fakeSSH(t, remoteHome), filepath.Join(bin, "ssh"))
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("RLY_SSH", fakeSSH(t, remoteHome))
 	if err := run([]string{"push", "--file", src, "--remote", "box"}); err != nil {
 		t.Fatal(err)
 	}
@@ -591,25 +589,25 @@ func TestGlobalConfig(t *testing.T) {
 		t.Error("init in ~ must not make ~/.rly/config")
 	}
 	// The template's examples, uncommented, are all allowed keys.
-	os.WriteFile(global, []byte(strings.NewReplacer("# max_bundle_bytes", "max_bundle_bytes", "# target", "target", "# ssh =", "ssh =").Replace(globalTemplate)), 0o644)
+	os.WriteFile(global, []byte(strings.NewReplacer("# max_bundle_bytes", "max_bundle_bytes", "# target", "target").Replace(globalTemplate)), 0o644)
 	if _, err := readGlobal(); err != nil {
 		t.Errorf("global template examples: %v", err)
 	}
 
 	// It is the bottom layer: fills gaps, loses to the project's files.
-	os.WriteFile(global, []byte("max_bundle_bytes = \"1M\"\n[remote]\ntarget = \"globalbox\"\nssh = \"ssh -p 2\"\n"), 0o644)
+	os.WriteFile(global, []byte("max_bundle_bytes = \"1M\"\n[remote]\ntarget = \"globalbox\"\n"), 0o644)
 	p := newProject(t, "max_bundle_bytes = \"2M\"\n", "")
 	cfg, err := loadConfig(p)
-	if err != nil || cfg.Remote.Target != "globalbox" || cfg.Remote.SSH != "ssh -p 2" || cfg.MaxBundleBytes != 2<<20 {
+	if err != nil || cfg.Remote.Target != "globalbox" || cfg.MaxBundleBytes != 2<<20 {
 		t.Fatalf("global as base layer: %+v %v", cfg, err)
 	}
 	os.WriteFile(p.localConfigFile(), []byte("[remote]\ntarget = \"localbox\"\n"), 0o644)
-	if cfg, _ := loadConfig(p); cfg.Remote.Target != "localbox" || cfg.Remote.SSH != "ssh -p 2" {
-		t.Errorf("config.local should win, keeping global ssh: %+v", cfg.Remote)
+	if cfg, _ := loadConfig(p); cfg.Remote.Target != "localbox" || cfg.MaxBundleBytes != 2<<20 {
+		t.Errorf("config.local should win: %+v", cfg)
 	}
 
 	// Per-project keys are refused in the global file.
-	for _, bad := range []string{"[remote]\nroot = \"~/x\"\n", "[[pull]]\nname = \"m\"\ntypes = [\"png\"]\n", "[[log]]\npath = \"x\"\n"} {
+	for _, bad := range []string{"[remote]\nroot = \"~/x\"\n", "[remote]\nssh = \"ssh\"\n", "[[pull]]\nname = \"m\"\ntypes = [\"png\"]\n", "[[log]]\npath = \"x\"\n"} {
 		os.WriteFile(global, []byte(bad), 0o644)
 		if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), "not allowed here") {
 			t.Errorf("global %q: %v", bad, err)
@@ -619,7 +617,8 @@ func TestGlobalConfig(t *testing.T) {
 	// Outside any project, push --file takes its target from the global
 	// config and lands in ~/.rly/files on the remote.
 	remoteHome := t.TempDir()
-	os.WriteFile(global, []byte(fmt.Sprintf("[remote]\ntarget = \"box\"\nssh = %q\n", fakeSSH(t, remoteHome))), 0o644)
+	os.WriteFile(global, []byte("[remote]\ntarget = \"box\"\n"), 0o644)
+	t.Setenv("RLY_SSH", fakeSSH(t, remoteHome))
 	dir := t.TempDir()
 	t.Chdir(dir)
 	writeFile(t, filepath.Join(dir, "x.txt"), "x")
@@ -677,7 +676,6 @@ open = true
 	for prefix, origin := range map[string]string{
 		`target = "nosaka"`:         "# ~/.rly/global.config",
 		`root = "~/work/proj"`:      "# .rly/config.local",
-		`ssh = "ssh"`:               "# default",
 		`max_bundle_bytes = "300M"`: "# flag --max-bundle-bytes",
 		"[[log]]":                   "# .rly/config",
 		"[[pull]]":                  "# .rly/config",
@@ -768,7 +766,7 @@ output = "app.db"
 }
 
 func (e *incrementalEnv) setSSH(cmd string) {
-	os.WriteFile(e.p.localConfigFile(), []byte(fmt.Sprintf("[remote]\nssh = %q\n", cmd)), 0o644)
+	e.t.Setenv("RLY_SSH", cmd)
 }
 
 func (e *incrementalEnv) appendLog(s string) {
@@ -1346,7 +1344,8 @@ func newPullEnv(t *testing.T, pulls string) *pullEnv {
 	e := &pullEnv{remote: filepath.Join(remoteHome, "proj")}
 	os.MkdirAll(e.remote, 0o755)
 	e.p = newProject(t, "[remote]\ntarget = \"box\"\nroot = \"proj\"\n"+pulls,
-		fmt.Sprintf("[remote]\nssh = %q\n", fakeSSH(t, remoteHome)))
+		"")
+	t.Setenv("RLY_SSH", fakeSSH(t, remoteHome))
 	t.Chdir(e.p.Root)
 	old := openFunc
 	openFunc = func(dir string) error { e.opened = append(e.opened, dir); return nil }
@@ -1467,7 +1466,7 @@ types = ["txt"]
 	}
 
 	// A remote root that doesn't exist fails up front.
-	os.WriteFile(e.p.localConfigFile(), []byte(strings.Replace(mustRead(t, e.p.localConfigFile()), "[remote]\n", "[remote]\nroot = \"gone\"\n", 1)), 0o644)
+	os.WriteFile(e.p.localConfigFile(), []byte("[remote]\nroot = \"gone\"\n"), 0o644)
 	if err := run([]string{"pull"}); err == nil || !strings.Contains(err.Error(), "gone doesn't exist there") {
 		t.Errorf("missing root: %v", err)
 	}
@@ -1481,15 +1480,6 @@ types = ["txt"]
 	if err := run([]string{"pull"}); err == nil || !strings.Contains(err.Error(), "no remote target") {
 		t.Errorf("no remote: %v", err)
 	}
-}
-
-func mustRead(t *testing.T, path string) string {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
 }
 
 func TestPullValidation(t *testing.T) {

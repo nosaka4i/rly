@@ -25,7 +25,7 @@ never rewritten; init on an existing project only fills gaps (e.g. after an
 rly upgrade). To undo init, delete .rly/.
 
 --global writes ~/.rly/global.config instead, for machine-wide defaults
-(the remote target, ssh command, size guard), from any directory. Plain
+(the remote target and size guard), from any directory. Plain
 init whose directory is your home does the same: home is never a project.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

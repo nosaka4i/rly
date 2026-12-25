@@ -92,7 +92,6 @@ func runConfig(opts *options, w io.Writer) error {
 			fmt.Fprintln(w, "# root not set: run rly init")
 		}
 	}
-	pr.kv("ssh", "remote.ssh", quote(cfg.Remote.SSH))
 
 	pr.destinations(cfg)
 

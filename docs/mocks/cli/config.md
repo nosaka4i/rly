@@ -19,7 +19,6 @@ max_bundle_bytes = "50M"                            # default
 [remote]
 target = "nosaka"                                   # ~/.rly/global.config
 root = "~/work/src/github.com/nosaka4i/sentient"    # .rly/config.local
-ssh = "ssh"                                         # default
 
 # pushes land in (on nosaka)
 #   bundles  ~/work/src/github.com/nosaka4i/sentient/.rly/bundles/
@@ -62,7 +61,6 @@ max_bundle_bytes = "50M"                            # default
 
 [remote]
 target = "nosaka"                                   # ~/.rly/global.config
-ssh = "ssh"                                         # default
 
 # pushes land in (on nosaka)
 #   files    ~/.rly/files/
@@ -79,5 +77,4 @@ max_bundle_bytes = "50M"                            # default
 
 [remote]
 # target not set: pass --remote, or run rly init --global
-ssh = "ssh"                                         # default
 ```

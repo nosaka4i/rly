@@ -60,8 +60,10 @@ type RemoteConfig struct {
 	// config.local (guessed as the same path under $HOME); it is never
 	// guessed at push or pull time.
 	Root string `toml:"root"`
-	// SSH is the ssh command to use, e.g. "ssh -p 2222". Defaults to "ssh".
-	SSH string `toml:"ssh"`
+	// SSH is the ssh command, "ssh" unless RLY_SSH says otherwise (the
+	// tests point it at a fake). Not a config key: ssh options belong in
+	// ~/.ssh/config under the target's alias.
+	SSH string `toml:"-"`
 	// Path is --remote-path / RLY_REMOTE_PATH: a one-run destination for
 	// pushes instead of <root>/.rly/bundles or files. Not a config key.
 	Path string `toml:"-"`
@@ -239,7 +241,6 @@ type GlobalConfig struct {
 	MaxBundleBytes ByteSize `toml:"max_bundle_bytes"`
 	Remote         struct {
 		Target string `toml:"target"`
-		SSH    string `toml:"ssh"`
 	} `toml:"remote"`
 }
 
@@ -264,7 +265,7 @@ func readGlobal() (map[string]any, error) {
 		for i, k := range u {
 			keys[i] = k.String()
 		}
-		return nil, fmt.Errorf("%s: %s not allowed here; the global config only holds [remote] target, ssh and max_bundle_bytes (the rest is per project)", file, strings.Join(keys, ", "))
+		return nil, fmt.Errorf("%s: %s not allowed here; the global config only holds [remote] target and max_bundle_bytes (the rest is per project)", file, strings.Join(keys, ", "))
 	}
 	return m, nil
 }
@@ -373,6 +374,7 @@ func (c *Config) applyOverrides(o Overrides) error {
 	}
 	set(&c.Remote.Target, "RLY_REMOTE", o.Remote)
 	set(&c.Remote.Path, "RLY_REMOTE_PATH", o.RemotePath)
+	set(&c.Remote.SSH, "RLY_SSH", "")
 
 	logs := o.Logs
 	if len(logs) == 0 {
@@ -531,7 +533,6 @@ const configTemplate = `# rly project configuration — check this file in.
 # unset to only bundle locally. A machine that reaches it differently (or
 # shouldn't push at all: target = "") overrides it in config.local.
 # target = "myserver"
-# ssh = "ssh -p 2222"
 # The project's root on the remote lives in config.local (root = "~/..."),
 # written by rly init. Pushes land in <root>/.rly/bundles/ (bundles) and
 # <root>/.rly/files/ (push --file).
@@ -590,8 +591,6 @@ const globalTemplate = `# rly global configuration: machine-wide defaults for ev
 [remote]
 # ssh destination: an alias from ~/.ssh/config, host, or user@host.
 # target = "myserver"
-# ssh command, e.g. "ssh -p 2222". Default: ssh
-# ssh = "ssh"
 `
 
 // initGlobal writes ~/.rly/global.config from the template; an existing

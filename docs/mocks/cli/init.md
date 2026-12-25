@@ -81,8 +81,6 @@ rly: /Users/me/.rly/global.config exists; edit it directly
 [remote]
 # ssh destination: an alias from ~/.ssh/config, host, or user@host.
 # target = "myserver"
-# ssh command, e.g. "ssh -p 2222". Default: ssh
-# ssh = "ssh"
 ```
 
 `max_bundle_bytes` comes before `[remote]`: in TOML, anything after a table header belongs
