@@ -39,7 +39,8 @@ var reservedNames = []string{bundlesName, filesName, stagingName}
 // Config is the merged shape of .rly/config and .rly/config.local. Env vars
 // and flags only override individual values for one invocation.
 type Config struct {
-	StagingDir string `toml:"staging_dir"`
+	// StagingDir is always <project>/.rly/staging; not configurable.
+	StagingDir string `toml:"-"`
 	// MaxBundleBytes bounds a bundle's uncompressed size before rly asks
 	// (or, without a terminal, refuses); --full is exempt.
 	MaxBundleBytes ByteSize         `toml:"max_bundle_bytes"`
@@ -155,7 +156,6 @@ type SnapshotConfig struct {
 
 // Overrides holds per-invocation values from flags; empty means "not set".
 type Overrides struct {
-	StagingDir     string
 	Remote         string
 	RemotePath     string
 	Logs           []string // replaces the configured log sources
@@ -362,24 +362,17 @@ func mergeMaps(dst, src map[string]any) {
 // applyOverrides layers env vars, then flags, over the file config. Paths
 // given this way are relative to the working directory, as typed.
 func (c *Config) applyOverrides(o Overrides) error {
-	set := func(dst *string, env, flag string, isPath bool) {
+	set := func(dst *string, env, flag string) {
 		v := os.Getenv(env)
 		if flag != "" {
 			v = flag
 		}
-		if v == "" {
-			return
+		if v != "" {
+			*dst = v
 		}
-		if isPath {
-			if abs, err := filepath.Abs(expandHome(v)); err == nil {
-				v = abs
-			}
-		}
-		*dst = v
 	}
-	set(&c.StagingDir, "RLY_STAGING", o.StagingDir, true)
-	set(&c.Remote.Target, "RLY_REMOTE", o.Remote, false)
-	set(&c.Remote.Path, "RLY_REMOTE_PATH", o.RemotePath, false)
+	set(&c.Remote.Target, "RLY_REMOTE", o.Remote)
+	set(&c.Remote.Path, "RLY_REMOTE_PATH", o.RemotePath)
 
 	logs := o.Logs
 	if len(logs) == 0 {
@@ -401,7 +394,7 @@ func (c *Config) applyOverrides(o Overrides) error {
 	}
 
 	maxBundle := ""
-	set(&maxBundle, "RLY_MAX_BUNDLE_BYTES", o.MaxBundleBytes, false)
+	set(&maxBundle, "RLY_MAX_BUNDLE_BYTES", o.MaxBundleBytes)
 	if maxBundle != "" {
 		n, err := parseSize(maxBundle)
 		if err != nil {
@@ -431,10 +424,7 @@ func (c *Config) applyDefaults(p *Project) {
 	if p == nil {
 		return // project-less push --file: nothing below applies
 	}
-	if c.StagingDir == "" {
-		c.StagingDir = filepath.Join(p.RlyDir, stagingName)
-	}
-	c.StagingDir = p.resolvePath(c.StagingDir)
+	c.StagingDir = filepath.Join(p.RlyDir, stagingName)
 	for i := range c.Logs {
 		c.Logs[i].Path = p.resolvePath(c.Logs[i].Path)
 	}
@@ -528,9 +518,6 @@ const configTemplate = `# rly project configuration — check this file in.
 # Personal/machine-specific overrides go in .rly/config.local (gitignored),
 # which uses the same keys. Env vars (RLY_*) and flags override both per run.
 # Relative paths are resolved from the project root (the directory holding .rly).
-
-# Where bundles are written locally (default: .rly/staging, gitignored).
-# staging_dir = ".rly/staging"
 
 # Size guard. If a bundle's new data (uncompressed) would exceed this, rly
 # asks before sending it — or fails when not run from a terminal; --yes

@@ -1,6 +1,6 @@
 # Relaying dev logs, state and mockups between machines
 
-**Status: built — see [main.go](../main.go) and [cmd/](../cmd): one file per subcommand ([root.go](../cmd/root.go), [push.go](../cmd/push.go), [pull.go](../cmd/pull.go), [init.go](../cmd/init.go), [config.go](../cmd/config.go), [version.go](../cmd/version.go)) plus [bundle.go](../cmd/bundle.go), [state.go](../cmd/state.go), [project.go](../cmd/project.go), [ssh.go](../cmd/ssh.go), [activity.go](../cmd/activity.go), [size.go](../cmd/size.go), [fileid_unix.go](../cmd/fileid_unix.go). v0.2.0 (2026-12-24): one layout under `.rly/` on both machines, the remote root written by `rly init`, `~/.rly/global.config`, `rly config` with origins; decided in [brainstorm.md](brainstorm.md). CLI mockups: [docs/mocks/cli/](mocks/cli/).**
+**Status: built — see [main.go](../main.go) and [cmd/](../cmd): one file per subcommand ([root.go](../cmd/root.go), [push.go](../cmd/push.go), [pull.go](../cmd/pull.go), [init.go](../cmd/init.go), [config.go](../cmd/config.go), [version.go](../cmd/version.go)) plus [bundle.go](../cmd/bundle.go), [state.go](../cmd/state.go), [project.go](../cmd/project.go), [ssh.go](../cmd/ssh.go), [activity.go](../cmd/activity.go), [size.go](../cmd/size.go), [fileid_unix.go](../cmd/fileid_unix.go). v0.2.0 (2026-12-24): one layout under `.rly/` on both machines, the remote root written by `rly init`, `~/.rly/global.config`, `rly config` with origins; v0.2.1: staging is always `.rly/staging` (no `staging_dir`); decided in [brainstorm.md](brainstorm.md). CLI mockups: [docs/mocks/cli/](mocks/cli/).**
 
 ## Context
 
@@ -49,11 +49,11 @@ reach it.
 | `rly init [DIR]` | create `.rly/` at DIR, else the git root, else cwd; in `~`, same as `--global` |
 | `rly init --global` | create `~/.rly/global.config` (machine-wide defaults), from anywhere |
 | `rly config` | print the resolved config with each value's origin |
-| `rly version` | `0.2.0` |
+| `rly version` | `0.2.1` |
 
 `completion` exists but is hidden from help. `--file` combined with any
-bundle flag (`--full`, `--local`, `--log`, `--max-bundle-bytes`, `--yes`,
-`--staging`) is an error. To undo `rly init`, delete `.rly/` (and
+bundle flag (`--full`, `--local`, `--log`, `--max-bundle-bytes`, `--yes`)
+is an error. To undo `rly init`, delete `.rly/` (and
 `~/.rly/global.config`); there is no reset command, as there is no
 `git deinit`.
 
@@ -109,7 +109,6 @@ which catches typos and keys that moved.
 | `[remote] ssh` | any layer | `ssh` |
 | `[remote] root` | project only (config.local) | none: written by `rly init` |
 | `max_bundle_bytes` | any layer | `50M` (`ByteSize`, [cmd/size.go](../cmd/size.go)) |
-| `staging_dir` | project only | `.rly/staging` |
 | `[[log]] path/name/skip` | project only | none |
 | `[[http]] name/url/timeout` | project only | none |
 | `[[snapshot]] name/command/output/dir/timeout` | project only | none |
@@ -281,7 +280,7 @@ the GNU rsync 3.2.8 on `nosaka` on 2026-12-22 with a real `rly pull`.
 
 Prints every resolved setting with its origin as a trailing TOML comment
 (`# ~/.rly/global.config`, `# .rly/config.local`, `# env RLY_REMOTE`,
-`# flag --staging`, `# default`), like `git config --show-origin`. A list
+`# flag --max-bundle-bytes`, `# default`), like `git config --show-origin`. A list
 is tagged with the file whose list won. It also shows where pushes land
 and where each pull comes from. Top-level keys come before `[remote]`, so
 the output stays valid TOML. Outside a project it shows the global layer

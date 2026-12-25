@@ -43,8 +43,7 @@ func (opts *options) addRemoteFlags(cmd *cobra.Command) {
 func (opts *options) addBundleFlags(cmd *cobra.Command) {
 	opts.addRemoteFlags(cmd)
 	f := cmd.Flags()
-	f.StringVar(&opts.o.StagingDir, "staging", "", "local staging directory (env RLY_STAGING)")
-	f.StringArrayVar(&opts.o.Logs, "log", nil, "log file or glob to bundle instead of the configured [[logs]]; repeatable (env RLY_LOGS, comma-separated)")
+	f.StringArrayVar(&opts.o.Logs, "log", nil, "log file or glob to bundle instead of the configured [[log]]; repeatable (env RLY_LOGS, comma-separated)")
 	f.StringVar(&opts.o.MaxBundleBytes, "max-bundle-bytes", "", `ask before bundles larger than this, e.g. "200M" (env RLY_MAX_BUNDLE_BYTES; default 50M)`)
 }
 

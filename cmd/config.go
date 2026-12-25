@@ -78,9 +78,6 @@ func runConfig(opts *options, w io.Writer) error {
 	// Top-level keys first: in TOML anything after [remote] belongs to it.
 	fmt.Fprintln(w)
 	pr.kv("max_bundle_bytes", "max_bundle_bytes", quote(formatSize(int64(cfg.MaxBundleBytes))))
-	if p != nil {
-		pr.kv("staging_dir", "staging_dir", quote(pr.local(cfg.StagingDir)))
-	}
 
 	fmt.Fprintln(w, "\n[remote]")
 	if cfg.Remote.Target != "" {
@@ -301,7 +298,6 @@ func overrideOrigins(o Overrides) map[string]string {
 		}
 	}
 	set("remote.target", "RLY_REMOTE", "remote", o.Remote)
-	set("staging_dir", "RLY_STAGING", "staging", o.StagingDir)
 	set("max_bundle_bytes", "RLY_MAX_BUNDLE_BYTES", "max-bundle-bytes", o.MaxBundleBytes)
 	logs := ""
 	if len(o.Logs) > 0 {

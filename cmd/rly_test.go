@@ -74,7 +74,7 @@ func TestRemoteDirExpr(t *testing.T) {
 	}
 }
 
-var rlyEnv = []string{"RLY_CONFIG", "RLY_STAGING", "RLY_REMOTE", "RLY_REMOTE_PATH", "RLY_LOGS", "RLY_MAX_BUNDLE_BYTES"}
+var rlyEnv = []string{"RLY_CONFIG", "RLY_REMOTE", "RLY_REMOTE_PATH", "RLY_LOGS", "RLY_MAX_BUNDLE_BYTES"}
 
 // clearEnv unsets rly's env vars and points HOME at an empty dir, so no
 // real ~/.rly/global.config leaks into a test.
@@ -101,7 +101,6 @@ func newProject(t *testing.T, config, local string) *Project {
 func TestPrecedence(t *testing.T) {
 	clearEnv(t)
 	p := newProject(t, `
-staging_dir = "out"
 max_bundle_bytes = 1000
 [remote]
 target = "filehost"
@@ -118,7 +117,6 @@ path = "logs"
 skip = ["c"]
 `)
 	t.Setenv("RLY_REMOTE", "envhost")
-	t.Setenv("RLY_STAGING", "/from/env")
 	cfg, err := loadConfig(p)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +128,7 @@ skip = ["c"]
 		t.Fatal(err)
 	}
 	cfg.applyDefaults(p)
-	if cfg.StagingDir != "/from/env" || cfg.Remote.Target != "flaghost" {
+	if cfg.Remote.Target != "flaghost" {
 		t.Fatalf("unexpected %+v", cfg)
 	}
 	if cfg.Logs[0].Path != filepath.Join(p.Root, "logs") {
@@ -611,7 +609,7 @@ func TestGlobalConfig(t *testing.T) {
 	}
 
 	// Per-project keys are refused in the global file.
-	for _, bad := range []string{"[remote]\nroot = \"~/x\"\n", "[[pull]]\nname = \"m\"\ntypes = [\"png\"]\n", "staging_dir = \"x\"\n"} {
+	for _, bad := range []string{"[remote]\nroot = \"~/x\"\n", "[[pull]]\nname = \"m\"\ntypes = [\"png\"]\n", "[[log]]\npath = \"x\"\n"} {
 		os.WriteFile(global, []byte(bad), 0o644)
 		if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), "not allowed here") {
 			t.Errorf("global %q: %v", bad, err)
@@ -667,7 +665,7 @@ open = true
 		}
 		return buf.String()
 	}
-	out := show("--staging", "/tmp/st")
+	out := show("--max-bundle-bytes", "300M")
 	lineWith := func(prefix string) string {
 		for _, l := range strings.Split(out, "\n") {
 			if strings.HasPrefix(l, prefix) {
@@ -680,8 +678,7 @@ open = true
 		`target = "nosaka"`:         "# ~/.rly/global.config",
 		`root = "~/work/proj"`:      "# .rly/config.local",
 		`ssh = "ssh"`:               "# default",
-		`max_bundle_bytes = "200M"`: "# env RLY_MAX_BUNDLE_BYTES",
-		`staging_dir = "/tmp/st"`:   "# flag --staging",
+		`max_bundle_bytes = "300M"`: "# flag --max-bundle-bytes",
 		"[[log]]":                   "# .rly/config",
 		"[[pull]]":                  "# .rly/config",
 	} {
@@ -1200,7 +1197,7 @@ func TestUnknownKeys(t *testing.T) {
 		{"[remote]\npath = \"~/in\"\n", "", "unknown key remote.path"},
 		{"[[pull]]\nname = \"m\"\ntyps = [\"png\"]\n", "", "unknown key pull.typs"},
 		{"", "[remote]\nroot = \"~/p\"\ntarget = 1\n", "config.local"},
-		{"", "stagin_dir = \"x\"\n", "config.local: unknown key stagin_dir"},
+		{"", "staging_dir = \"x\"\n", "config.local: unknown key staging_dir"},
 	} {
 		p := newProject(t, c.config, c.local)
 		if _, err := loadConfig(p); err == nil || !strings.Contains(err.Error(), c.want) {

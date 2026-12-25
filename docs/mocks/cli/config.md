@@ -15,7 +15,6 @@ Inside a project:
 #               .rly/config.local
 
 max_bundle_bytes = "50M"                            # default
-staging_dir = ".rly/staging"                        # default
 
 [remote]
 target = "nosaka"                                   # ~/.rly/global.config

@@ -106,7 +106,6 @@ replace. Unknown keys are an error, naming the file and key.
 
 ```toml
 # .rly/config
-# staging_dir = ".rly/staging"   # default
 # max_bundle_bytes = "50M"       # default; ask before bigger bundles
 
 [remote]
@@ -164,7 +163,6 @@ The global config may only hold `[remote] target`, `ssh` and
 | Setting | Env var | Flag |
 |---|---|---|
 | config file | `RLY_CONFIG` | `--config` |
-| `staging_dir` | `RLY_STAGING` | `--staging` |
 | `remote.target` | `RLY_REMOTE` | `--remote` |
 | push destination (one run) | `RLY_REMOTE_PATH` | `--remote-path` |
 | `[[log]]` sources | `RLY_LOGS` (comma-separated) | `--log PATH` (repeatable) |
